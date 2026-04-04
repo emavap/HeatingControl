@@ -41,6 +41,7 @@ from .const import (
     DEVICE_SWITCH_ENTITY_TEMPLATE,
     DOMAIN,
     ENTITY_DECISION_DIAGNOSTICS,
+    ENTITY_OUTDOOR_TEMP_BAND,
     ENTITY_PRESENCE,
     MASTER_SWITCH_ENTITY_ID,
     SCHEDULE_SWITCH_ENTITY_TEMPLATE,
@@ -280,29 +281,15 @@ class HeatingControlDashboardStrategy(Strategy):
             },
         ]
 
-        # Add outdoor temperature button if sensor is configured
+        # Add outdoor temperature button if sensor is configured.
+        # Uses ENTITY_OUTDOOR_TEMP_BAND (a CoordinatorEntity) so the band label
+        # and icon update live via WebSocket instead of being frozen in the static
+        # layout string that is generated once per page load.
         if outdoor_temp_sensor:
-            if outdoor_temp_state == "very_cold":
-                mode_label = "Very Cold"
-                mode_icon = "mdi:snowflake-alert"
-                threshold_label = f"<{outdoor_very_cold_threshold:g}°"
-            elif outdoor_temp_state == "cold":
-                mode_label = "Cold"
-                mode_icon = "mdi:snowflake"
-                threshold_label = f"{outdoor_very_cold_threshold:g}°-{outdoor_temp_threshold:g}°"
-            elif outdoor_temp_state == "warm":
-                mode_label = "Warm"
-                mode_icon = "mdi:weather-sunny"
-                threshold_label = f"≥{outdoor_cool_threshold:g}°"
-            else:
-                mode_label = "Mild"
-                mode_icon = "mdi:thermometer"
-                threshold_label = f"{outdoor_temp_threshold:g}°-{outdoor_cool_threshold:g}°"
             buttons.insert(1, {
                 "type": "button",
-                "entity": outdoor_temp_sensor,
-                "name": f"{mode_label} ({threshold_label})",
-                "icon": mode_icon,
+                "entity": ENTITY_OUTDOOR_TEMP_BAND,
+                "name": f"Outdoor ({outdoor_very_cold_threshold:g}°/{outdoor_temp_threshold:g}°/{outdoor_cool_threshold:g}°)",
                 "icon_height": "50px",
                 "show_name": True,
                 "show_state": True,

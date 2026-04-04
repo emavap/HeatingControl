@@ -13,6 +13,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import (
     DOMAIN,
     SENSOR_DECISION_DIAGNOSTICS,
+    SENSOR_OUTDOOR_TEMP_BAND,
 )
 from .coordinator import HeatingControlCoordinator
 
@@ -28,6 +29,7 @@ async def async_setup_entry(
     async_add_entities(
         [
             DecisionDiagnosticsSensor(coordinator, entry),
+            OutdoorTempBandSensor(coordinator, entry),
         ]
     )
 
@@ -112,3 +114,65 @@ class DecisionDiagnosticsSensor(HeatingControlSensor):
             }
         )
         return diagnostics
+
+
+_BAND_LABELS = {
+    "very_cold": "Very Cold",
+    "cold": "Cold",
+    "mild": "Mild",
+    "warm": "Warm",
+}
+
+_BAND_ICONS = {
+    "very_cold": "mdi:snowflake-alert",
+    "cold": "mdi:snowflake",
+    "mild": "mdi:thermometer",
+    "warm": "mdi:weather-sunny",
+}
+
+
+class OutdoorTempBandSensor(HeatingControlSensor):
+    """Sensor for the current outdoor temperature band.
+
+    Reports 'Very Cold', 'Cold', 'Mild', or 'Warm' as its state, mirroring
+    the coordinator's Schmitt-trigger classification.  Because this is a proper
+    HA entity, the dashboard button that references it gets live updates via
+    WebSocket instead of stale layout-baked strings.
+    """
+
+    def __init__(
+        self, coordinator: HeatingControlCoordinator, entry: ConfigEntry
+    ) -> None:
+        """Initialize the sensor."""
+        super().__init__(
+            coordinator,
+            entry,
+            SENSOR_OUTDOOR_TEMP_BAND,
+            "Outdoor Temp Band",
+        )
+
+    @property
+    def native_value(self) -> str:
+        """Return the human-readable band label."""
+        snapshot = self.coordinator.data
+        if not snapshot:
+            return _BAND_LABELS["mild"]
+        state = snapshot.diagnostics.outdoor_temp_state
+        return _BAND_LABELS.get(state, _BAND_LABELS["mild"])
+
+    @property
+    def icon(self) -> str:
+        """Return an icon that matches the current band."""
+        snapshot = self.coordinator.data
+        if not snapshot:
+            return _BAND_ICONS["mild"]
+        state = snapshot.diagnostics.outdoor_temp_state
+        return _BAND_ICONS.get(state, _BAND_ICONS["mild"])
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Expose the raw outdoor temperature for convenience."""
+        snapshot = self.coordinator.data
+        if not snapshot:
+            return {}
+        return {"outdoor_temp": snapshot.diagnostics.outdoor_temp}
