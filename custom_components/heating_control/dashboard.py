@@ -504,22 +504,15 @@ class HeatingControlDashboardStrategy(Strategy):
                 elif decision.enabled:
                     presence_str = "Home required: Waiting..."
 
-            # Temperature condition status
-            temp_condition_str = ""
             temp_condition = getattr(decision, "temp_condition", "always")
             temp_condition_met = getattr(decision, "temp_condition_met", True)
+            condition_badge, condition_label = self._format_schedule_band(temp_condition)
+            band_match_str = ""
             if temp_condition != "always":
-                condition_label = {
-                    "not_cold": "Legacy above very cold",
-                    "very_cold": "Very cold only",
-                    "cold": "Cold only",
-                    "mild": "Mild only",
-                    "warm": "Warm only",
-                }.get(temp_condition, temp_condition.replace("_", " ").title())
                 if temp_condition_met:
-                    temp_condition_str = f"{condition_label}: ✓"
+                    band_match_str = "Yes"
                 elif decision.enabled:
-                    temp_condition_str = f"{condition_label}: ✗"
+                    band_match_str = "No"
 
             # Devices info
             if controlling_count > 0:
@@ -535,6 +528,7 @@ class HeatingControlDashboardStrategy(Strategy):
             # Build card with switch and info
             card_entities: List[Dict[str, Any]] = [
                 {"entity": switch_entity, "name": "Enabled"},
+                {"type": "text", "name": "Band", "text": condition_label},
                 {"type": "text", "name": "Time", "text": time_str},
                 {"type": "text", "name": "Status", "text": status},
             ]
@@ -542,8 +536,8 @@ class HeatingControlDashboardStrategy(Strategy):
             if presence_str:
                 card_entities.append({"type": "text", "name": "Presence", "text": presence_str})
 
-            if temp_condition_str:
-                card_entities.append({"type": "text", "name": "Temp Condition", "text": temp_condition_str})
+            if band_match_str:
+                card_entities.append({"type": "text", "name": "Band Match", "text": band_match_str})
 
             for mode_line in mode_lines:
                 card_entities.append({"type": "text", "name": "Mode", "text": mode_line})
@@ -557,7 +551,7 @@ class HeatingControlDashboardStrategy(Strategy):
             status_icon = self._get_schedule_status_icon(decision)
             schedule_cards.append({
                 "type": "entities",
-                "title": f"{status_icon} {decision.name}",
+                "title": f"{status_icon} [{condition_badge}] {decision.name}",
                 "entities": card_entities,
                 "state_color": True,
             })
@@ -579,6 +573,21 @@ class HeatingControlDashboardStrategy(Strategy):
                 },
             ],
         }
+
+    @staticmethod
+    def _format_schedule_band(temp_condition: str) -> tuple[str, str]:
+        """Return a compact badge and readable label for a schedule band."""
+        return {
+            "always": ("ALL", "Always"),
+            "not_cold": ("LEGACY", "Legacy above very cold"),
+            "very_cold": ("VERY COLD", "Very cold"),
+            "cold": ("COLD", "Cold"),
+            "mild": ("MILD", "Mild"),
+            "warm": ("WARM", "Warm"),
+        }.get(
+            temp_condition,
+            (temp_condition.replace("_", " ").upper(), temp_condition.replace("_", " ").title()),
+        )
 
     def _resolve_coordinator(self):
         """Return the coordinator for the requested config entry (or the first available)."""

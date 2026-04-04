@@ -290,6 +290,91 @@ async def test_device_cards_precede_schedule_cards_in_diagnostics_section() -> N
 
 
 @pytest.mark.asyncio
+async def test_schedule_cards_show_band_badge_and_band_field() -> None:
+    """Schedule cards should make the outdoor band obvious at a glance."""
+    schedule_decision = ScheduleDecision(
+        schedule_id="cold_morning",
+        name="Cold Morning",
+        start_time="06:00",
+        end_time="09:00",
+        hvac_mode="heat",
+        hvac_mode_home="heat",
+        hvac_mode_away=None,
+        only_when_home=False,
+        enabled=True,
+        is_active=True,
+        in_time_window=True,
+        presence_ok=True,
+        temp_condition="cold",
+        temp_condition_met=True,
+        device_count=1,
+        devices=("climate.living_room",),
+        schedule_device_trackers=(),
+        target_temp=21.0,
+        target_temp_home=21.0,
+        target_temp_away=None,
+        target_fan="auto",
+    )
+
+    device_decision = DeviceDecision(
+        entity_id="climate.living_room",
+        should_be_active=True,
+        active_schedules=("cold_morning",),
+        hvac_mode="heat",
+        target_temp=21.0,
+        target_fan="auto",
+    )
+
+    diagnostics = DiagnosticsSnapshot(
+        now_time="2024-01-01T06:30:00",
+        tracker_states={},
+        trackers_home=1,
+        trackers_total=1,
+        auto_heating_enabled=True,
+        schedule_count=1,
+        active_schedules=1,
+        active_devices=1,
+    )
+
+    snapshot = HeatingStateSnapshot(
+        everyone_away=False,
+        anyone_home=True,
+        schedule_decisions={"cold_morning": schedule_decision},
+        device_decisions={"climate.living_room": device_decision},
+        diagnostics=diagnostics,
+    )
+
+    config_entry = DummyConfigEntry(
+        "entry-band",
+        options={
+            CONF_CLIMATE_DEVICES: ["climate.living_room"],
+            CONF_DEVICE_TRACKERS: [],
+        },
+    )
+    coordinator = DummyCoordinator(config_entry, snapshot)
+    state_map = {
+        "climate.living_room": _state("heat", current=21.5, target=22.0),
+    }
+    hass = _build_hass({"entry-band": coordinator}, states=state_map)
+    strategy = HeatingControlDashboardStrategy(hass, {"entry_id": "entry-band"})
+
+    result = await strategy.async_generate()
+
+    cards = result["views"][0]["cards"][0]["cards"]
+    schedules_section = next(
+        card for card in cards
+        if card.get("type") == "vertical-stack"
+        and card.get("cards")
+        and card["cards"][0].get("content") == "### Schedules"
+    )
+    schedule_card = schedules_section["cards"][1]["cards"][0]
+
+    assert schedule_card["title"] == "[ON] [COLD] Cold Morning"
+    assert {"type": "text", "name": "Band", "text": "Cold"} in schedule_card["entities"]
+    assert {"type": "text", "name": "Band Match", "text": "Yes"} in schedule_card["entities"]
+
+
+@pytest.mark.asyncio
 async def test_strategy_handles_missing_integration() -> None:
     """When the coordinator is missing, a helpful message should be returned."""
     hass = SimpleNamespace(

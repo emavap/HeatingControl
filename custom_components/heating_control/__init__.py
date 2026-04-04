@@ -104,36 +104,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.info(
             "Migrating entity registry: renaming everyone_away -> presence"
         )
-        old_unique_id = f"{entry.entry_id}_{BINARY_SENSOR_EVERYONE_AWAY}"
-        new_unique_id = f"{entry.entry_id}_{BINARY_SENSOR_PRESENCE}"
-        target_entity_id = "binary_sensor.heating_control_presence"
-        entity_registry = er.async_get(hass)
-
-        @callback
-        def _update_presence_entity(
-            entity_entry: er.RegistryEntry,
-        ) -> dict[str, str] | None:
-            """Rename the everyone_away entity to presence."""
-            if entity_entry.unique_id == old_unique_id:
-                # If the new unique ID already exists, this is a duplicate stale
-                # legacy entry from a previously partial migration. Remove it.
-                if entity_registry.async_get_entity_id(
-                    "binary_sensor", DOMAIN, new_unique_id
-                ):
-                    _LOGGER.warning(
-                        "Removing duplicate legacy presence entity %s during migration",
-                        entity_entry.entity_id,
-                    )
-                    entity_registry.async_remove(entity_entry.entity_id)
-                    return None
-
-                updates: dict[str, str] = {"new_unique_id": new_unique_id}
-                if not entity_registry.async_is_registered(target_entity_id):
-                    updates["new_entity_id"] = target_entity_id
-                return updates
-            return None
-
-        await er.async_migrate_entries(hass, entry.entry_id, _update_presence_entity)
+        _migrate_presence_entity_registry(hass, entry.entry_id)
 
         hass.config_entries.async_update_entry(entry, minor_version=2)
         _LOGGER.info("Migration to version 2.2 complete")
@@ -155,6 +126,56 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.info("Migration to version 2.3 complete")
 
     return True
+
+
+@callback
+def _migrate_presence_entity_registry(hass: HomeAssistant, entry_id: str) -> None:
+    """Migrate legacy everyone_away entities to the presence naming scheme.
+
+    This migration is intentionally defensive: if the new entity_id or unique_id
+    already exists because of a prior partial migration or a manually recreated
+    entity, the stale legacy entity is removed instead of aborting startup.
+    """
+    old_unique_id = f"{entry_id}_{BINARY_SENSOR_EVERYONE_AWAY}"
+    new_unique_id = f"{entry_id}_{BINARY_SENSOR_PRESENCE}"
+    target_entity_id = "binary_sensor.heating_control_presence"
+    entity_registry = er.async_get(hass)
+
+    for entity_entry in er.async_entries_for_config_entry(entity_registry, entry_id):
+        if entity_entry.unique_id != old_unique_id:
+            continue
+
+        conflict_entity_id = entity_registry.async_get_entity_id(
+            entity_entry.domain,
+            entity_entry.platform,
+            new_unique_id,
+        )
+        if conflict_entity_id and conflict_entity_id != entity_entry.entity_id:
+            _LOGGER.warning(
+                "Removing duplicate legacy presence entity %s because %s already uses unique_id %s",
+                entity_entry.entity_id,
+                conflict_entity_id,
+                new_unique_id,
+            )
+            entity_registry.async_remove(entity_entry.entity_id)
+            continue
+
+        updates: dict[str, str] = {"new_unique_id": new_unique_id}
+        if (
+            not entity_registry.async_is_registered(target_entity_id)
+            or target_entity_id == entity_entry.entity_id
+        ):
+            updates["new_entity_id"] = target_entity_id
+
+        try:
+            entity_registry.async_update_entity(entity_entry.entity_id, **updates)
+        except ValueError as err:
+            _LOGGER.warning(
+                "Removing legacy presence entity %s after migration conflict: %s",
+                entity_entry.entity_id,
+                err,
+            )
+            entity_registry.async_remove(entity_entry.entity_id)
 
 
 def _migrate_outdoor_temperature_config(config: dict[str, Any]) -> dict[str, Any]:
