@@ -20,7 +20,9 @@ from .const import (
     CONF_DEVICE_OFF_TEMPERATURES,
     CONF_DEVICE_TRACKERS,
     CONF_DISABLED_DEVICES,
+    CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
     CONF_OUTDOOR_TEMP_SENSOR,
+    CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
     CONF_OUTDOOR_TEMP_THRESHOLD,
     CONF_SCHEDULES,
     CONF_SCHEDULE_DEVICES,
@@ -38,7 +40,9 @@ from .const import (
     CONF_SCHEDULE_TEMP_CONDITION,
     CONF_SCHEDULE_TEMPERATURE,
     DEFAULT_FINAL_SETTLE,
+    DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD,
     DEFAULT_OUTDOOR_TEMP_HYSTERESIS,
+    DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
     DEFAULT_OUTDOOR_TEMP_THRESHOLD,
     DEFAULT_SCHEDULE_END,
     DEFAULT_SCHEDULE_FAN_MODE,
@@ -48,8 +52,12 @@ from .const import (
     DEFAULT_SETTLE_SECONDS,
     DOMAIN,
     TEMP_CONDITION_ALWAYS,
+    TEMP_CONDITION_NOT_COLD,
+    TEMP_CONDITION_MILD,
+    TEMP_CONDITION_VERY_COLD,
     TEMP_CONDITION_COLD,
     TEMP_CONDITION_WARM,
+    TEMPERATURE_STEP,
     UPDATE_CYCLE_TIMEOUT,
     UPDATE_INTERVAL,
     WATCHDOG_STUCK_THRESHOLD,
@@ -132,8 +140,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         # Key: schedule_id, Value: (is_active, hvac_mode, target_temp, target_fan)
         self._previous_schedule_states: Optional[Dict[str, Tuple[bool, str, Optional[float], Optional[str]]]] = None
         self._previous_presence_state: Optional[bool] = None
-        # Track outdoor temperature state for Schmitt trigger hysteresis
-        # Prevents rapid cold↔warm switching when temp hovers around threshold
+        # Track outdoor temperature state for Schmitt trigger hysteresis.
+        # Prevents rapid switching between very_cold/cold/mild/warm bands.
         self._previous_outdoor_temp_state: Optional[str] = None
         self._force_update = False
 
@@ -316,7 +324,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         - Force update is requested (e.g., config change) - no history reset
         - First run (no previous state) - with history reset
         - Presence changed (anyone_home) - with history reset
-        - Outdoor temperature state changed (cold↔warm) - with history reset
+        - Outdoor temperature state changed (band transition) - with history reset
         - Schedule activation changed (is_active) - with history reset
         - Schedule settings changed (hvac_mode, temperature, fan) for active schedules - with history reset
         - Schedule was added/removed - with history reset
@@ -347,7 +355,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             )
             return (True, True)
 
-        # Detect outdoor temperature state changes (cold↔warm)
+        # Detect outdoor temperature state changes (very_cold/cold/mild/warm)
         # This triggers control application to turn off devices when schedules become inactive
         current_outdoor_state = snapshot.diagnostics.outdoor_temp_state
         if (
@@ -485,6 +493,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             last_update_duration=self._last_update_duration,
             timed_out_devices=tuple(self._timed_out_devices),
             watchdog_status=watchdog_status,
+            outdoor_temp=snapshot.diagnostics.outdoor_temp,
+            outdoor_temp_state=snapshot.diagnostics.outdoor_temp_state,
         )
 
         # Return new snapshot with enriched diagnostics
@@ -760,72 +770,152 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         )
         return is_home
 
-    def _get_outdoor_temp_state(self, config: Dict[str, Any]) -> Tuple[Optional[float], str]:
-        """Get outdoor temperature and determine if it's 'cold' or 'warm'.
+    @staticmethod
+    def _resolve_outdoor_temp_thresholds(config: Dict[str, Any]) -> Tuple[float, float, float]:
+        """Resolve outdoor temperature thresholds with backward-compatible defaults."""
+        if CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD in config:
+            very_cold_threshold = float(
+                config.get(
+                    CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+                    DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+                )
+            )
+            cold_threshold = float(
+                config.get(
+                    CONF_OUTDOOR_TEMP_THRESHOLD,
+                    max(DEFAULT_OUTDOOR_TEMP_THRESHOLD, very_cold_threshold + TEMPERATURE_STEP),
+                )
+            )
+        else:
+            very_cold_threshold = float(
+                config.get(
+                    CONF_OUTDOOR_TEMP_THRESHOLD,
+                    DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+                )
+            )
+            cold_threshold = max(
+                DEFAULT_OUTDOOR_TEMP_THRESHOLD,
+                very_cold_threshold + TEMPERATURE_STEP,
+            )
 
-        Uses Schmitt trigger (hysteresis) to prevent rapid switching when
-        temperature hovers around the threshold:
-        - warm→cold: requires temp < threshold (e.g., < 5°C)
-        - cold→warm: requires temp >= threshold + hysteresis (e.g., >= 6°C)
+        cool_threshold = float(
+            config.get(
+                CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
+                max(DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD, cold_threshold + TEMPERATURE_STEP),
+            )
+        )
+
+        if cold_threshold <= very_cold_threshold:
+            cold_threshold = very_cold_threshold + TEMPERATURE_STEP
+        if cool_threshold <= cold_threshold:
+            cool_threshold = cold_threshold + TEMPERATURE_STEP
+
+        return very_cold_threshold, cold_threshold, cool_threshold
+
+    @staticmethod
+    def _base_outdoor_temp_state(
+        outdoor_temp: float,
+        very_cold_threshold: float,
+        cold_threshold: float,
+        cool_threshold: float,
+    ) -> str:
+        """Classify outdoor temperature without hysteresis."""
+        if outdoor_temp < very_cold_threshold:
+            return "very_cold"
+        if outdoor_temp < cold_threshold:
+            return "cold"
+        if outdoor_temp >= cool_threshold:
+            return "warm"
+        return "mild"
+
+    def _get_outdoor_temp_state(self, config: Dict[str, Any]) -> Tuple[Optional[float], str]:
+        """Get outdoor temperature and determine the current outdoor band.
 
         Returns:
-            Tuple of (outdoor_temp, temp_state) where temp_state is 'cold' or 'warm'.
-            If sensor is unavailable, returns (None, 'warm') as a safe default.
+            Tuple of (outdoor_temp, temp_state) where temp_state is one of
+            "very_cold", "cold", "mild", or "warm".
+            If sensor is unavailable, returns (None, "mild") as a safe default.
         """
         sensor_entity = config.get(CONF_OUTDOOR_TEMP_SENSOR)
-        threshold = config.get(CONF_OUTDOOR_TEMP_THRESHOLD, DEFAULT_OUTDOOR_TEMP_THRESHOLD)
+        very_cold_threshold, cold_threshold, cool_threshold = self._resolve_outdoor_temp_thresholds(config)
         hysteresis = DEFAULT_OUTDOOR_TEMP_HYSTERESIS
 
         if not sensor_entity:
-            # No sensor configured - treat as "always" condition (warm is safe default)
+            # No sensor configured - fall back to the neutral band.
             _LOGGER.debug("No outdoor temperature sensor configured")
-            return None, "warm"
+            return None, "mild"
 
         state = self.hass.states.get(sensor_entity)
         if not state or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
             _LOGGER.warning(
-                "Outdoor temperature sensor %s is unavailable, defaulting to 'warm' state",
+                "Outdoor temperature sensor %s is unavailable, defaulting to 'mild' state",
                 sensor_entity,
             )
-            return None, "warm"
+            return None, "mild"
 
         try:
             outdoor_temp = float(state.state)
         except (ValueError, TypeError):
             _LOGGER.warning(
-                "Outdoor temperature sensor %s has invalid value '%s', defaulting to 'warm' state",
+                "Outdoor temperature sensor %s has invalid value '%s', defaulting to 'mild' state",
                 sensor_entity,
                 state.state,
             )
-            return None, "warm"
+            return None, "mild"
 
         # Schmitt trigger logic with hysteresis
         previous_state = self._previous_outdoor_temp_state
         if previous_state is None:
-            # First run: use simple threshold comparison
-            temp_state = "cold" if outdoor_temp < threshold else "warm"
+            temp_state = self._base_outdoor_temp_state(
+                outdoor_temp, very_cold_threshold, cold_threshold, cool_threshold
+            )
+        elif previous_state == "very_cold":
+            if outdoor_temp < very_cold_threshold + hysteresis:
+                temp_state = "very_cold"
+            else:
+                temp_state = self._base_outdoor_temp_state(
+                    outdoor_temp, very_cold_threshold, cold_threshold, cool_threshold
+                )
         elif previous_state == "cold":
-            # Currently cold: only switch to warm if temp >= threshold + hysteresis
-            temp_state = "warm" if outdoor_temp >= threshold + hysteresis else "cold"
+            if outdoor_temp < very_cold_threshold:
+                temp_state = "very_cold"
+            elif outdoor_temp < cold_threshold + hysteresis:
+                temp_state = "cold"
+            else:
+                temp_state = self._base_outdoor_temp_state(
+                    outdoor_temp, very_cold_threshold, cold_threshold, cool_threshold
+                )
+        elif previous_state == "warm":
+            if outdoor_temp >= cool_threshold - hysteresis:
+                temp_state = "warm"
+            else:
+                temp_state = self._base_outdoor_temp_state(
+                    outdoor_temp, very_cold_threshold, cold_threshold, cool_threshold
+                )
         else:
-            # Currently warm: only switch to cold if temp < threshold
-            temp_state = "cold" if outdoor_temp < threshold else "warm"
+            temp_state = self._base_outdoor_temp_state(
+                outdoor_temp, very_cold_threshold, cold_threshold, cool_threshold
+            )
 
         # Log state transitions
         if previous_state != temp_state:
             _LOGGER.info(
-                "Outdoor temp state transition: %s → %s (temp: %.1f°C, threshold: %.1f°C, hysteresis: %.1f°C)",
+                "Outdoor temp state transition: %s → %s (temp: %.1f°C, very cold: %.1f°C, heat: %.1f°C, cool: %.1f°C, hysteresis: %.1f°C)",
                 previous_state or "None",
                 temp_state,
                 outdoor_temp,
-                threshold,
+                very_cold_threshold,
+                cold_threshold,
+                cool_threshold,
                 hysteresis,
             )
         else:
             _LOGGER.debug(
-                "Outdoor temp: %.1f°C, threshold: %.1f°C (+%.1f°C hysteresis), state: %s",
+                "Outdoor temp: %.1f°C, thresholds: very cold %.1f°C / heat %.1f°C / cool %.1f°C (+%.1f°C hysteresis), state: %s",
                 outdoor_temp,
-                threshold,
+                very_cold_threshold,
+                cold_threshold,
+                cool_threshold,
                 hysteresis,
                 temp_state,
             )
@@ -968,16 +1058,31 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 CONF_SCHEDULE_FAN_MODE, DEFAULT_SCHEDULE_FAN_MODE
             )
 
-            # Get temperature condition for this schedule
-            # Note: Default to WARM for migration - existing schedules without this field
-            # will be treated as "warm" schedules (active when outdoor temp >= threshold)
-            temp_condition = schedule.get(CONF_SCHEDULE_TEMP_CONDITION, TEMP_CONDITION_WARM)
+            # Legacy two-band configs used "cold" below the old threshold and
+            # "warm" (or missing) at/above it. Map them onto the new four-band
+            # model until migration persists the converted values.
+            temp_condition = schedule.get(CONF_SCHEDULE_TEMP_CONDITION)
+            if CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD not in config:
+                if temp_condition == TEMP_CONDITION_COLD:
+                    temp_condition = TEMP_CONDITION_VERY_COLD
+                elif temp_condition == TEMP_CONDITION_WARM:
+                    temp_condition = TEMP_CONDITION_COLD
+                elif temp_condition is None:
+                    temp_condition = TEMP_CONDITION_ALWAYS
+            elif temp_condition is None:
+                temp_condition = TEMP_CONDITION_ALWAYS
 
             # Evaluate if temperature condition is met
             if temp_condition == TEMP_CONDITION_ALWAYS:
                 temp_condition_met = True
+            elif temp_condition == TEMP_CONDITION_NOT_COLD:
+                temp_condition_met = outdoor_temp_state in {"cold", "mild", "warm"}
+            elif temp_condition == TEMP_CONDITION_VERY_COLD:
+                temp_condition_met = outdoor_temp_state == "very_cold"
             elif temp_condition == TEMP_CONDITION_COLD:
                 temp_condition_met = outdoor_temp_state == "cold"
+            elif temp_condition == TEMP_CONDITION_MILD:
+                temp_condition_met = outdoor_temp_state == "mild"
             elif temp_condition == TEMP_CONDITION_WARM:
                 temp_condition_met = outdoor_temp_state == "warm"
             else:

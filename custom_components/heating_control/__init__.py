@@ -30,7 +30,20 @@ from .const import (
     ATTR_SCHEDULE_NAME,
     BINARY_SENSOR_EVERYONE_AWAY,
     BINARY_SENSOR_PRESENCE,
+    CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
+    CONF_SCHEDULES,
+    CONF_SCHEDULE_TEMP_CONDITION,
+    CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+    CONF_OUTDOOR_TEMP_THRESHOLD,
     CONF_SCHEDULE_ENABLED,
+    DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD,
+    DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+    DEFAULT_OUTDOOR_TEMP_THRESHOLD,
+    TEMP_CONDITION_ALWAYS,
+    TEMP_CONDITION_COLD,
+    TEMP_CONDITION_VERY_COLD,
+    TEMP_CONDITION_WARM,
+    TEMPERATURE_STEP,
     DASHBOARD_CREATED_KEY,
     DASHBOARD_ENTRY_ID_LENGTH,
     DASHBOARD_ICON,
@@ -46,7 +59,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Config entry version for migrations
 CONFIG_VERSION = 2
-CONFIG_MINOR_VERSION = 2
+CONFIG_MINOR_VERSION = 3
 
 PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.SWITCH]
 
@@ -108,12 +121,89 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
         await er.async_migrate_entries(hass, entry.entry_id, _update_presence_entity)
 
-        hass.config_entries.async_update_entry(
-            entry, minor_version=CONFIG_MINOR_VERSION
-        )
+        hass.config_entries.async_update_entry(entry, minor_version=2)
         _LOGGER.info("Migration to version 2.2 complete")
 
+    # Version 2.2 -> 2.3: persist new outdoor temperature thresholds.
+    # Existing schedules are preserved as-is; this only adds the new config keys
+    # required for full four-band configuration (very_cold/cold/mild/warm).
+    if entry.version == 2 and entry.minor_version < 3:
+        config_source = entry.options if entry.options else entry.data
+        migrated_config = _migrate_outdoor_temperature_config(config_source)
+
+        update_kwargs: dict[str, Any] = {"minor_version": CONFIG_MINOR_VERSION}
+        if entry.options:
+            update_kwargs["options"] = migrated_config
+        else:
+            update_kwargs["data"] = migrated_config
+
+        hass.config_entries.async_update_entry(entry, **update_kwargs)
+        _LOGGER.info("Migration to version 2.3 complete")
+
     return True
+
+
+def _migrate_outdoor_temperature_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Return config migrated to the four-band outdoor temperature model."""
+    migrated = dict(config)
+
+    legacy_threshold = float(
+        migrated.get(
+            CONF_OUTDOOR_TEMP_THRESHOLD,
+            DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+        )
+    )
+
+    if CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD in migrated:
+        very_cold_threshold = float(
+            migrated.get(
+                CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+                DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+            )
+        )
+        cold_threshold = float(
+            migrated.get(
+                CONF_OUTDOOR_TEMP_THRESHOLD,
+                max(DEFAULT_OUTDOOR_TEMP_THRESHOLD, very_cold_threshold + TEMPERATURE_STEP),
+            )
+        )
+    else:
+        very_cold_threshold = legacy_threshold
+        cold_threshold = max(
+            DEFAULT_OUTDOOR_TEMP_THRESHOLD,
+            very_cold_threshold + TEMPERATURE_STEP,
+        )
+    cool_threshold = float(
+        migrated.get(
+            CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
+            max(DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD, cold_threshold + TEMPERATURE_STEP),
+        )
+    )
+
+    if very_cold_threshold >= cold_threshold:
+        cold_threshold = very_cold_threshold + TEMPERATURE_STEP
+    if cool_threshold <= cold_threshold:
+        cool_threshold = cold_threshold + TEMPERATURE_STEP
+
+    migrated[CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD] = very_cold_threshold
+    migrated[CONF_OUTDOOR_TEMP_THRESHOLD] = cold_threshold
+    migrated[CONF_OUTDOOR_TEMP_COOL_THRESHOLD] = cool_threshold
+
+    schedules = migrated.get(CONF_SCHEDULES, [])
+    migrated_schedules = []
+    for schedule in schedules:
+        migrated_schedule = dict(schedule)
+        temp_condition = migrated_schedule.get(CONF_SCHEDULE_TEMP_CONDITION)
+        if temp_condition == TEMP_CONDITION_COLD:
+            migrated_schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_VERY_COLD
+        elif temp_condition == TEMP_CONDITION_WARM:
+            migrated_schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_COLD
+        elif temp_condition is None:
+            migrated_schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_ALWAYS
+        migrated_schedules.append(migrated_schedule)
+    migrated[CONF_SCHEDULES] = migrated_schedules
+
+    return migrated
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

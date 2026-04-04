@@ -10,7 +10,7 @@ This is a Home Assistant custom integration that automatically controls climate 
 
 - **Schedule-based control**: Define time windows when devices should be active
 - **Presence detection**: Automatically adjust behavior when people are home or away
-- **Outdoor temperature conditions**: Enable/disable schedules based on outdoor temperature (cold/warm mode)
+- **Outdoor temperature conditions**: Enable/disable schedules based on `very cold`, `cold`, `mild`, `warm`, or a legacy compatibility band above the very-cold threshold
 - **Multi-device support**: Control multiple climate devices with different schedules
 - **Away mode settings**: Define alternative settings when nobody is home
 - **Auto-generated dashboard**: Lovelace dashboard showing all controls and status
@@ -54,7 +54,7 @@ Coordinator (_async_update_data)
     ↓
 1. Calculate State (_calculate_heating_state)
    - Evaluate presence (anyone_home, everyone_away)
-   - Evaluate outdoor temperature (cold/warm state)
+   - Evaluate outdoor temperature (very_cold/cold/mild/warm state)
    - Evaluate all schedules → ScheduleDecisions
    - Aggregate per-device → DeviceDecisions
     ↓
@@ -74,7 +74,7 @@ Coordinator (_async_update_data)
 **`coordinator.py`** - The brain of the integration
 - `HeatingControlCoordinator`: DataUpdateCoordinator that orchestrates the entire decision pipeline
 - `_calculate_heating_state()`: Pure calculation function that evaluates schedules and builds decisions
-- `_get_outdoor_temp_state()`: Reads outdoor temperature sensor and determines cold/warm state
+- `_get_outdoor_temp_state()`: Reads outdoor temperature sensor and determines very_cold/cold/mild/warm state
 - `_derive_auto_end_times()`: Calculates when schedules end based on per-device timelines
 - `_detect_state_transitions()`: Determines if control application is needed (presence/schedule changes)
 - Schedule evaluation uses "most recent start time wins" precedence when multiple schedules target same device
@@ -92,7 +92,7 @@ Coordinator (_async_update_data)
 - `DiagnosticsSnapshot`: Metadata for debugging (includes outdoor_temp and outdoor_temp_state)
 
 **`config_flow.py`** - Multi-step configuration wizard
-- Step 1: Global settings (device trackers, auto heating toggle, outdoor temp sensor, threshold)
+- Step 1: Global settings (device trackers, auto heating toggle, outdoor temp sensor, very cold/heating/cooling thresholds)
 - Step 2: Select climate devices to manage
 - Step 3: Manage schedules (add/edit/delete with temperature condition selection)
 - Schedule management includes validation and confirmation dialogs
@@ -107,7 +107,7 @@ Coordinator (_async_update_data)
 **`dashboard.py`** - Auto-generated Lovelace dashboard
 - `HeatingControlDashboardStrategy`: Generates single-column layout
 - Shows thermostat cards, schedule status, outdoor temperature mode, diagnostics
-- Status grid displays: presence, outdoor temp (cold/warm), active schedules, active devices
+- Status grid displays: presence, outdoor temp band, active schedules, active devices
 - Automatically created on integration setup
 
 ### Schedule Precedence Logic
@@ -158,7 +158,9 @@ Configuration is stored in `config_entry.data` or `config_entry.options`:
     "device_trackers": ["device_tracker.person1", "device_tracker.person2"],
     "automatic_heating_enabled": True,
     "outdoor_temp_sensor": "sensor.outdoor_temperature",  # Optional
-    "outdoor_temp_threshold": 5.0,  # °C - default threshold for cold/warm mode
+    "outdoor_temp_very_cold_threshold": 5.0,
+    "outdoor_temp_threshold": 18.0,
+    "outdoor_temp_cool_threshold": 25.0,
     "climate_devices": ["climate.bedroom_ac", "climate.kitchen_ac"],
     "disabled_devices": ["climate.kitchen_ac"],  # Devices excluded from automatic control
     "device_off_temperatures": {  # Optional - for thermostats that don't support off mode
@@ -172,7 +174,7 @@ Configuration is stored in `config_entry.data` or `config_entry.options`:
             "start_time": "07:00",
             "end_time": "10:00",  # Optional, auto-calculated if omitted
             "hvac_mode": "heat",  # or "cool", "off"
-            "temp_condition": "cold",  # "always", "cold", or "warm"
+            "temp_condition": "cold",  # "always", "not_cold", "very_cold", "cold", "mild", or "warm"
             "only_when_home": True,
             "schedule_device_trackers": [],  # Optional per-schedule trackers
             "away_hvac_mode": "off",  # Optional away mode
@@ -248,29 +250,36 @@ The integration supports temperature-conditional schedules that automatically en
 **Global Configuration:**
 
 - `outdoor_temp_sensor`: Optional Home Assistant sensor entity providing outdoor temperature
-- `outdoor_temp_threshold`: Temperature threshold in °C (default: 5°C)
+- `outdoor_temp_very_cold_threshold`: Temperature below which the state is `very_cold`
+- `outdoor_temp_threshold`: Heating threshold separating `cold` from `mild`
+- `outdoor_temp_cool_threshold`: Cooling threshold separating `mild` from `warm`
 
 **Per-Schedule Configuration:**
 
-- `temp_condition`: One of `"always"`, `"cold"`, or `"warm"`
+- `temp_condition`: One of `"always"`, `"very_cold"`, `"cold"`, `"mild"`, `"warm"`, or legacy `"not_cold"`
 
 **Behavior:**
 
-- **Cold schedules**: Only active when `outdoor_temp < threshold`
-- **Warm schedules**: Only active when `outdoor_temp >= threshold`
+- **Very cold schedules**: Only active when `outdoor_temp < very_cold_threshold`
+- **Cold schedules**: Active only between `very_cold_threshold` and `outdoor_temp_threshold`
+- **Mild schedules**: Active only between heating and cooling thresholds
+- **Warm schedules**: Active when `outdoor_temp >= outdoor_temp_cool_threshold`
+- **Legacy schedules (`not_cold`)**: Compatibility mode, active when the outdoor band is `cold`, `mild`, or `warm`
 - **Always schedules**: Active regardless of outdoor temperature
-- **Sensor unavailable/not configured**: Defaults to "warm" state (warm schedules active)
+- **Sensor unavailable/not configured**: Defaults to `mild`
 
 **Migration from Previous Versions:**
 
-- Existing schedules without `temp_condition` are treated as "warm" schedules
-- New schedules default to "always" in the UI
-- Default threshold is 5°C for migration compatibility
+- Existing schedules without `temp_condition` are migrated to `always`
+- Legacy `warm` schedules are migrated to `cold`
+- Legacy `cold` schedules are migrated to `very_cold`
+- The previous single threshold is reused as the new `very cold` threshold during migration
+- New schedules default to `always` in the UI
 
 **Dashboard Display:**
 
-- Status grid shows outdoor temperature with cold (❄️) or warm (☀️) icon
-- Schedule cards show temperature condition status (e.g., "Cold only: ✓" or "Cold only: ✗")
+- Status grid shows outdoor temperature with a band label (`Very Cold`, `Cold`, `Mild`, `Warm`)
+- Schedule cards show temperature condition status (for example `Cold only: ✓`)
 
 ## Code Patterns to Follow
 
@@ -308,5 +317,5 @@ await self._hass.services.async_call(
 ## Version Information
 
 - Home Assistant: 2024.4.4 (minimum)
-- Config Version: 2.1
+- Config Version: 2.3
 - Version 1 configs are incompatible and trigger reconfiguration flow

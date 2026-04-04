@@ -29,7 +29,8 @@ class ScheduleDecision:
         is_active: True if schedule is currently controlling devices.
         in_time_window: True if current time is within schedule window.
         presence_ok: True if presence requirement is satisfied.
-        temp_condition: Temperature condition ("always", "cold", "warm").
+        temp_condition: Temperature condition
+            ("always", "not_cold", "very_cold", "cold", "mild", "warm").
         temp_condition_met: True if outdoor temp condition is satisfied.
         device_count: Number of climate devices this schedule controls.
         devices: Tuple of climate entity IDs this schedule controls.
@@ -138,7 +139,8 @@ class DiagnosticsSnapshot:
         timed_out_devices: Tuple of entity IDs that timed out during control.
         watchdog_status: Health status ("healthy", "degraded", "stuck").
         outdoor_temp: Current outdoor temperature if sensor is configured, None otherwise.
-        outdoor_temp_state: Current outdoor temperature state ("cold" or "warm").
+        outdoor_temp_state: Current outdoor temperature state
+            ("very_cold", "cold", "mild", or "warm").
     """
 
     now_time: str
@@ -153,7 +155,7 @@ class DiagnosticsSnapshot:
     timed_out_devices: Tuple[str, ...] = tuple()
     watchdog_status: str = "healthy"
     outdoor_temp: Optional[float] = None
-    outdoor_temp_state: str = "warm"
+    outdoor_temp_state: str = "mild"
 
     def as_dict(self) -> Dict[str, object]:
         """Return a dictionary representation used by diagnostics sensors."""

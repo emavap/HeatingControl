@@ -31,9 +31,13 @@ from .const import (
     CONF_CLIMATE_DEVICES,
     CONF_DEVICE_TRACKERS,
     CONF_DISABLED_DEVICES,
+    CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
     CONF_OUTDOOR_TEMP_SENSOR,
+    CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
     CONF_OUTDOOR_TEMP_THRESHOLD,
+    DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD,
     DEFAULT_OUTDOOR_TEMP_THRESHOLD,
+    DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
     DEVICE_SWITCH_ENTITY_TEMPLATE,
     DOMAIN,
     ENTITY_DECISION_DIAGNOSTICS,
@@ -193,16 +197,25 @@ class HeatingControlDashboardStrategy(Strategy):
 
         # Get outdoor temperature sensor and threshold from config
         outdoor_temp_sensor = None
+        outdoor_very_cold_threshold = DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD
         outdoor_temp_threshold = DEFAULT_OUTDOOR_TEMP_THRESHOLD
+        outdoor_cool_threshold = DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD
         if coordinator:
             config = coordinator.config
             outdoor_temp_sensor = config.get(CONF_OUTDOOR_TEMP_SENSOR)
+            outdoor_very_cold_threshold = config.get(
+                CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+                DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+            )
             outdoor_temp_threshold = config.get(CONF_OUTDOOR_TEMP_THRESHOLD, DEFAULT_OUTDOOR_TEMP_THRESHOLD)
+            outdoor_cool_threshold = config.get(
+                CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
+                DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD,
+            )
 
         # Get outdoor temperature state from diagnostics
         outdoor_temp = getattr(diagnostics, "outdoor_temp", None) if diagnostics else None
-        outdoor_temp_state = getattr(diagnostics, "outdoor_temp_state", "warm") if diagnostics else "warm"
-        is_cold = outdoor_temp_state == "cold"
+        outdoor_temp_state = getattr(diagnostics, "outdoor_temp_state", "mild") if diagnostics else "mild"
 
         # Check if master heating is enabled
         auto_heating_enabled = getattr(diagnostics, "auto_heating_enabled", True) if diagnostics else True
@@ -269,15 +282,22 @@ class HeatingControlDashboardStrategy(Strategy):
 
         # Add outdoor temperature button if sensor is configured
         if outdoor_temp_sensor:
-            # Show current temp, mode (cold/warm), and threshold
-            if outdoor_temp is not None:
-                temp_display = f"{outdoor_temp:g}°"
+            if outdoor_temp_state == "very_cold":
+                mode_label = "Very Cold"
+                mode_icon = "mdi:snowflake-alert"
+                threshold_label = f"<{outdoor_very_cold_threshold:g}°"
+            elif outdoor_temp_state == "cold":
+                mode_label = "Cold"
+                mode_icon = "mdi:snowflake"
+                threshold_label = f"{outdoor_very_cold_threshold:g}°-{outdoor_temp_threshold:g}°"
+            elif outdoor_temp_state == "warm":
+                mode_label = "Warm"
+                mode_icon = "mdi:weather-sunny"
+                threshold_label = f"≥{outdoor_cool_threshold:g}°"
             else:
-                temp_display = "N/A"
-            mode_label = "Cold" if is_cold else "Warm"
-            mode_icon = "mdi:snowflake" if is_cold else "mdi:weather-sunny"
-
-            threshold_label = f"<{outdoor_temp_threshold:g}°" if is_cold else f"≥{outdoor_temp_threshold:g}°"
+                mode_label = "Mild"
+                mode_icon = "mdi:thermometer"
+                threshold_label = f"{outdoor_temp_threshold:g}°-{outdoor_cool_threshold:g}°"
             buttons.insert(1, {
                 "type": "button",
                 "entity": outdoor_temp_sensor,
@@ -489,7 +509,13 @@ class HeatingControlDashboardStrategy(Strategy):
             temp_condition = getattr(decision, "temp_condition", "always")
             temp_condition_met = getattr(decision, "temp_condition_met", True)
             if temp_condition != "always":
-                condition_label = "Cold only" if temp_condition == "cold" else "Warm only"
+                condition_label = {
+                    "not_cold": "Legacy above very cold",
+                    "very_cold": "Very cold only",
+                    "cold": "Cold only",
+                    "mild": "Mild only",
+                    "warm": "Warm only",
+                }.get(temp_condition, temp_condition.replace("_", " ").title())
                 if temp_condition_met:
                     temp_condition_str = f"{condition_label}: ✓"
                 elif decision.enabled:

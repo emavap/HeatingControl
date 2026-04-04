@@ -18,7 +18,9 @@ from .const import (
     CONF_CLIMATE_DEVICES,
     CONF_DEVICE_OFF_TEMPERATURES,
     CONF_DEVICE_TRACKERS,
+    CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
     CONF_OUTDOOR_TEMP_SENSOR,
+    CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
     CONF_OUTDOOR_TEMP_THRESHOLD,
     CONF_SCHEDULE_AWAY_HVAC_MODE,
     CONF_SCHEDULE_AWAY_TEMPERATURE,
@@ -36,6 +38,8 @@ from .const import (
     CONF_SCHEDULE_TEMPERATURE,
     CONF_SCHEDULES,
     DEFAULT_OFF_TEMPERATURE,
+    DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD,
+    DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
     DEFAULT_OUTDOOR_TEMP_THRESHOLD,
     DEFAULT_SCHEDULE_FAN_MODE,
     DEFAULT_SCHEDULE_HVAC_MODE,
@@ -43,6 +47,8 @@ from .const import (
     DEFAULT_SCHEDULE_TEMPERATURE,
     DOMAIN,
     HVAC_MODE_OPTIONS,
+    TEMP_CONDITION_COLD,
+    TEMP_CONDITION_MILD,
     TEMP_CONDITION_ALWAYS,
     TEMP_CONDITION_OPTIONS,
     TEMP_CONDITION_WARM,
@@ -61,6 +67,59 @@ def _extract_trackers(config: dict[str, Any] | None) -> list[str]:
 
     trackers = config.get(CONF_DEVICE_TRACKERS, [])
     return list(trackers)
+
+
+def _resolve_outdoor_temp_defaults(config: dict[str, Any] | None) -> tuple[float, float, float]:
+    """Return default threshold values with backwards-compatible fallbacks."""
+    config = config or {}
+    if CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD in config:
+        very_cold_threshold = float(
+            config.get(
+                CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+                DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+            )
+        )
+        cold_threshold = float(
+            config.get(
+                CONF_OUTDOOR_TEMP_THRESHOLD,
+                max(DEFAULT_OUTDOOR_TEMP_THRESHOLD, very_cold_threshold + TEMPERATURE_STEP),
+            )
+        )
+    else:
+        very_cold_threshold = float(
+            config.get(
+                CONF_OUTDOOR_TEMP_THRESHOLD,
+                DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+            )
+        )
+        cold_threshold = max(
+            DEFAULT_OUTDOOR_TEMP_THRESHOLD,
+            very_cold_threshold + TEMPERATURE_STEP,
+        )
+
+    cool_threshold = float(
+        config.get(
+            CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
+            max(DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD, cold_threshold + TEMPERATURE_STEP),
+        )
+    )
+
+    if cold_threshold <= very_cold_threshold:
+        cold_threshold = very_cold_threshold + TEMPERATURE_STEP
+    if cool_threshold <= cold_threshold:
+        cool_threshold = cold_threshold + TEMPERATURE_STEP
+
+    return very_cold_threshold, cold_threshold, cool_threshold
+
+
+def _validate_outdoor_temp_thresholds(user_input: dict[str, Any]) -> str | None:
+    """Validate outdoor temperature thresholds ordering."""
+    very_cold_threshold, cold_threshold, cool_threshold = _resolve_outdoor_temp_defaults(
+        user_input
+    )
+    if not very_cold_threshold < cold_threshold < cool_threshold:
+        return "invalid_outdoor_temp_thresholds"
+    return None
 
 
 def _is_duplicate_schedule_name(
@@ -186,7 +245,7 @@ class HeatingControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Heating Control."""
 
     VERSION = 2
-    MINOR_VERSION = 1
+    MINOR_VERSION = 3
 
     def __init__(self):
         """Initialize the config flow state containers."""
@@ -204,13 +263,22 @@ class HeatingControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            self._global_settings = {
-                **user_input,
-                CONF_DEVICE_TRACKERS: list(user_input.get(CONF_DEVICE_TRACKERS, [])),
-            }
-            return await self.async_step_select_devices()
+            threshold_error = _validate_outdoor_temp_thresholds(user_input)
+            if threshold_error:
+                errors["base"] = threshold_error
+            else:
+                self._global_settings = {
+                    **user_input,
+                    CONF_DEVICE_TRACKERS: list(user_input.get(CONF_DEVICE_TRACKERS, [])),
+                }
+                return await self.async_step_select_devices()
 
-        default_trackers = _extract_trackers(self._global_settings)
+        form_defaults = user_input or self._global_settings
+        default_trackers = _extract_trackers(form_defaults)
+        very_cold_threshold, cold_threshold, cool_threshold = _resolve_outdoor_temp_defaults(
+            form_defaults
+        )
+        current_sensor = form_defaults.get(CONF_OUTDOOR_TEMP_SENSOR)
 
         data_schema = vol.Schema(
             {
@@ -220,13 +288,37 @@ class HeatingControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ): selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="device_tracker", multiple=True)
                 ),
-                vol.Required(CONF_AUTO_HEATING_ENABLED, default=True): selector.BooleanSelector(),
-                vol.Optional(CONF_OUTDOOR_TEMP_SENSOR): selector.EntitySelector(
+                vol.Required(
+                    CONF_AUTO_HEATING_ENABLED,
+                    default=form_defaults.get(CONF_AUTO_HEATING_ENABLED, True),
+                ): selector.BooleanSelector(),
+                vol.Optional(
+                    CONF_OUTDOOR_TEMP_SENSOR,
+                    default=current_sensor,
+                ): selector.EntitySelector(
+                    selector.EntitySelectorConfig(domain="sensor", multiple=False)
+                ) if current_sensor else selector.EntitySelector(
                     selector.EntitySelectorConfig(domain="sensor", multiple=False)
                 ),
                 vol.Optional(
+                    CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+                    default=very_cold_threshold,
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=-20.0, max=40.0, step=0.5, unit_of_measurement="°C"
+                    )
+                ),
+                vol.Optional(
                     CONF_OUTDOOR_TEMP_THRESHOLD,
-                    default=DEFAULT_OUTDOOR_TEMP_THRESHOLD
+                    default=cold_threshold
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=-20.0, max=40.0, step=0.5, unit_of_measurement="°C"
+                    )
+                ),
+                vol.Optional(
+                    CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
+                    default=cool_threshold,
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(
                         min=-20.0, max=40.0, step=0.5, unit_of_measurement="°C"
@@ -416,7 +508,7 @@ class HeatingControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "info": (
                     "Configure a schedule with a start time; it stays active until the next schedule starts. "
                     "Select HVAC modes and temperatures for when people are home, and optionally different settings "
-                    "for when everyone is away. Use 'Temperature Condition' to activate this schedule only when outdoor temperature is cold or warm."
+                    "for when everyone is away. Use 'Temperature Condition' to activate this schedule only when outdoor temperature is very cold, cold, mild, or warm."
                 )
             }
         )
@@ -469,15 +561,25 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Manage the options - global settings."""
-        if user_input is not None:
-            self._global_settings = {
-                **user_input,
-                CONF_DEVICE_TRACKERS: list(user_input.get(CONF_DEVICE_TRACKERS, [])),
-            }
-            return await self.async_step_select_devices()
-
+        errors: dict[str, str] = {}
         current_config = self.config_entry.options or self.config_entry.data
-        default_trackers = _extract_trackers(current_config)
+
+        if user_input is not None:
+            threshold_error = _validate_outdoor_temp_thresholds(user_input)
+            if threshold_error:
+                errors["base"] = threshold_error
+            else:
+                self._global_settings = {
+                    **user_input,
+                    CONF_DEVICE_TRACKERS: list(user_input.get(CONF_DEVICE_TRACKERS, [])),
+                }
+                return await self.async_step_select_devices()
+
+        form_defaults = user_input or current_config
+        default_trackers = _extract_trackers(form_defaults)
+        very_cold_threshold, cold_threshold, cool_threshold = _resolve_outdoor_temp_defaults(
+            form_defaults
+        )
 
         # Build schema fields - handle optional outdoor temp sensor carefully
         schema_fields = {
@@ -489,12 +591,12 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
             ),
             vol.Required(
                 CONF_AUTO_HEATING_ENABLED,
-                default=current_config.get(CONF_AUTO_HEATING_ENABLED, True)
+                default=form_defaults.get(CONF_AUTO_HEATING_ENABLED, True)
             ): selector.BooleanSelector(),
         }
 
         # Only add default for outdoor_temp_sensor if it's configured
-        current_sensor = current_config.get(CONF_OUTDOOR_TEMP_SENSOR)
+        current_sensor = form_defaults.get(CONF_OUTDOOR_TEMP_SENSOR)
         if current_sensor:
             schema_fields[vol.Optional(
                 CONF_OUTDOOR_TEMP_SENSOR,
@@ -508,8 +610,26 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
             )
 
         schema_fields[vol.Optional(
+            CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+            default=very_cold_threshold
+        )] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=-20.0, max=40.0, step=0.5, unit_of_measurement="°C"
+            )
+        )
+
+        schema_fields[vol.Optional(
             CONF_OUTDOOR_TEMP_THRESHOLD,
-            default=current_config.get(CONF_OUTDOOR_TEMP_THRESHOLD, DEFAULT_OUTDOOR_TEMP_THRESHOLD)
+            default=cold_threshold
+        )] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=-20.0, max=40.0, step=0.5, unit_of_measurement="°C"
+            )
+        )
+
+        schema_fields[vol.Optional(
+            CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
+            default=cool_threshold
         )] = selector.NumberSelector(
             selector.NumberSelectorConfig(
                 min=-20.0, max=40.0, step=0.5, unit_of_measurement="°C"
@@ -518,7 +638,11 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
 
         data_schema = vol.Schema(schema_fields)
 
-        return self.async_show_form(step_id="init", data_schema=data_schema)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=data_schema,
+            errors=errors,
+        )
 
     async def async_step_select_devices(
         self, user_input: dict[str, Any] | None = None
@@ -775,7 +899,7 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
                 "info": (
                     "Configure a schedule with a start time; it stays active until the next schedule starts. "
                     "Select HVAC modes and temperatures for when people are home, and optionally different settings "
-                    "for when everyone is away. Use 'Temperature Condition' to activate this schedule only when outdoor temperature is cold or warm."
+                    "for when everyone is away. Use 'Temperature Condition' to activate this schedule only when outdoor temperature is very cold, cold, mild, or warm."
                 )
             }
         )
@@ -945,8 +1069,10 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
                 ),
                 vol.Optional(
                     CONF_SCHEDULE_TEMP_CONDITION,
-                    # Default to WARM for migration - existing schedules without this field
-                    default=current_schedule.get(CONF_SCHEDULE_TEMP_CONDITION, TEMP_CONDITION_WARM)
+                    default=current_schedule.get(
+                        CONF_SCHEDULE_TEMP_CONDITION,
+                        TEMP_CONDITION_COLD,
+                    )
                 ): selector.SelectSelector(
                     selector.SelectSelectorConfig(
                         options=TEMP_CONDITION_OPTIONS,
@@ -978,8 +1104,13 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
         if fan_mode:
             schedule_info_parts.append(f"- Fan Mode: {fan_mode}")
 
-        temp_condition = current_schedule.get(CONF_SCHEDULE_TEMP_CONDITION, TEMP_CONDITION_WARM)
-        schedule_info_parts.append(f"- Temperature Condition: {temp_condition.title()}")
+        temp_condition = current_schedule.get(
+            CONF_SCHEDULE_TEMP_CONDITION,
+            TEMP_CONDITION_COLD,
+        )
+        schedule_info_parts.append(
+            f"- Temperature Condition: {temp_condition.replace('_', ' ').title()}"
+        )
         schedule_info_parts.append(f"- Only When Home: {'Yes' if current_schedule.get(CONF_SCHEDULE_ONLY_WHEN_HOME, True) else 'No'}")
 
         devices = current_schedule.get(CONF_SCHEDULE_DEVICES, [])

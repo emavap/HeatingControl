@@ -1,6 +1,6 @@
 # Heating Control
 
-A custom Home Assistant integration that **automatically controls** climate devices based on schedules, presence, and time-based rules. The integration directly manages your heating/cooling devices without requiring additional automations.
+A custom Home Assistant integration that **automatically controls** climate devices based on schedules, presence, outdoor temperature bands, and time-based rules. The integration directly manages your heating/cooling devices without requiring additional automations.
 
 ## Features
 
@@ -9,6 +9,7 @@ A custom Home Assistant integration that **automatically controls** climate devi
 - **Many-to-Many Relationships**: Devices can be in multiple schedules, schedules can have multiple devices
 - **Per-Schedule HVAC Modes**: Choose heating, cooling, or explicit off per schedule
 - **Presence-Based**: Schedules can require someone to be home
+- **Outdoor Temperature Bands**: Use `very cold`, `cold`, `mild`, `warm`, or the legacy compatibility band above the very-cold threshold
 - **Binary Sensors**: Monitor heating decisions and current state
 - **Decision Diagnostics**: Full visibility into heating logic
 
@@ -81,6 +82,10 @@ Configure settings that apply to all schedules:
 
 - **Device Trackers**: One or more device trackers for presence detection (optional)
 - **Automatic Heating**: Master enable/disable switch for automatic heating
+- **Outdoor Temperature Sensor**: Optional sensor used for temperature-based schedule selection
+- **Very Cold Threshold**: Below this value, `very_cold` schedules match
+- **Heating Threshold**: From `very cold threshold` up to this value, `cold` schedules match
+- **Cooling Threshold**: At or above this value, `warm` schedules match
 
 ### Step 2: Select Climate Devices
 
@@ -99,7 +104,25 @@ For each schedule, configure:
 - **Automatic End**: The schedule stays active until another schedule begins
 - **Away HVAC Mode & Temperature (optional)**: Fallback settings used when the schedule is active but everyone is away
 - **Only When Home**: Schedule only active when someone is home
+- **Temperature Condition**: Choose when the schedule applies based on outdoor temperature:
+  - `Always`
+  - `Very cold`
+  - `Cold`
+  - `Mild`
+  - `Warm`
+  - `Legacy: above very cold threshold`
 - **Devices**: Select which climate devices this schedule controls
+
+### Outdoor Temperature Bands
+
+When an outdoor temperature sensor is configured, the integration classifies the outside temperature into one of four bands:
+
+- **Very cold**: below `very cold threshold`
+- **Cold**: from `very cold threshold` up to `heating threshold`
+- **Mild**: from `heating threshold` up to `cooling threshold`
+- **Warm**: at or above `cooling threshold`
+
+The schedule selector also exposes **Legacy: above very cold threshold**, which preserves the old two-band split if you still need it explicitly.
 
 ## How It Works
 
@@ -109,20 +132,19 @@ Every 60 seconds, the integration:
 
 1. **Evaluates All Schedules**:
    - Time Window Check: Is current time within the schedule window?
-   - Presence Check: Is presence requirement met (only when home)?
-   - Schedule Active: Both conditions must be true
+   - Outdoor Temperature Check: Does the configured temperature condition match the current band?
+   - Presence Check: Presence affects which settings are used, not whether the schedule exists in the time window
+   - Schedule Active: A schedule is active when automatic heating is enabled, the schedule is enabled, the time window matches, and the temperature condition matches
 
 2. **Determines Device States**:
    - Devices can be assigned to **multiple schedules**
-   - If **any** active schedule includes a device, it should be on
+   - If an active schedule includes a device, that device follows the most recently started active schedule for that device
    - Devices not in any schedule: are left alone (not controlled by integration)
-   - **Temperature Selection**: When a device is in multiple active schedules with different temperatures, the **highest temperature wins**
-   - **Fan Mode**: Uses the fan mode from the schedule with the highest temperature
+   - **Precedence Rule**: The most recently started active schedule wins for HVAC mode, target temperature, and fan mode
 
 3. **Controls Climate Devices Directly**:
-   - Turns devices ON/OFF based on schedule decisions
-   - Sets temperature from the active schedule (highest if multiple schedules)
-   - Sets fan mode from the active schedule
+   - Turns devices ON/OFF based on the chosen schedule decision
+   - Sets temperature and fan mode from the winning active schedule
    - Only sends commands when state changes (avoids unnecessary calls)
 
 ## Logic Explained
@@ -140,11 +162,14 @@ For each configured schedule, the integration checks:
 3. **Time Window Check**:
    - Check if current time is between start_time and end_time
    - Handles schedules that span midnight (e.g., 22:00 to 07:00)
-4. **Presence Check**:
-   - If "Only When Home" is enabled, at least one device tracker must be "home"
-   - If "Only When Home" is disabled, this check always passes
+4. **Outdoor Temperature Check**:
+   - Evaluate the configured condition against the current outdoor band
+  - Supported conditions are `always`, `very cold`, `cold`, `mild`, `warm`, and a legacy compatibility option above the very-cold threshold
+5. **Presence Rule**:
+   - Presence does **not** decide whether the schedule is active
+   - Presence decides whether the schedule uses home settings, away settings, or an effective `off`
 
-If ALL conditions pass, the schedule is **ACTIVE**.
+If the schedule is enabled, automatic heating is enabled, the time window matches, and the temperature condition matches, the schedule is **ACTIVE**.
 
 #### Step 2: Collect Device Assignments
 
@@ -159,14 +184,14 @@ For devices that are NOT in any active schedule:
 
 - The integration leaves their current state untouched; no commands are sent
 
-#### Step 4: Resolve Temperature Conflicts (Highest Wins)
+#### Step 4: Resolve Schedule Precedence (Most Recent Start Wins)
 
 For each device with at least one active schedule:
 
-1. Collect all HVAC mode entries recorded in step 2
-2. If any active schedule sets the mode to `off`, the device is turned off
-3. Otherwise, **select the entry with the highest requested temperature** (ties fall back to schedule order)
-4. Use the temperature and fan mode from the selected schedule
+1. Collect all active schedule entries recorded in step 2
+2. Select the entry whose start time is the most recent for the current moment
+3. If two schedules started at the same time, the later schedule in the configuration wins
+4. Use the HVAC mode, temperature, and fan mode from that selected schedule
 
 **Example:**
 ```
@@ -177,8 +202,9 @@ Active Schedules:
   - "Evening Heat": 23°C, fan: "high"
 
 Result:
-  - Target Temperature: 23°C (highest)
-  - Target Fan Mode: "high" (from "Evening Heat" schedule)
+  - If "Evening Heat" started most recently, it wins
+  - Target Temperature: 23°C
+  - Target Fan Mode: "high"
 ```
 
 #### Step 5: Execute Control Commands
@@ -343,7 +369,7 @@ The integration **automatically controls** all configured climate devices every 
 ### What Happens Automatically
 
 1. **Schedule Evaluation**: All schedules are evaluated based on current time and presence rules
-2. **Decision Building**: Target HVAC state, temperature, and fan mode are computed for every managed climate device (highest temperature wins)
+2. **Decision Building**: Target HVAC state, temperature, and fan mode are computed for every managed climate device using the most recently started active schedule for that device
 3. **Change Detection**: Decisions are compared against the last command sent to each entity to determine what actually needs to change
 4. **Command Dispatch**: HVAC mode, temperature, and fan commands are sent only where differences are detected, with settle delays when toggling HVAC state
 
@@ -425,6 +451,16 @@ The dashboard will regenerate based on your current configuration.
 ### Services
 
 Heating Control exposes the `heating_control.set_schedule_enabled` service so automations and dashboards can enable or disable schedules programmatically. Provide either a `schedule_id` (preferred) or `schedule_name`, plus an optional `entry_id` when multiple integration instances exist.
+
+## Migration Notes
+
+Existing installations are migrated conservatively:
+
+- the old single outdoor threshold is reused as the new `very cold` threshold
+- the new default thresholds are `5°C` very cold, `18°C` heating, and `25°C` cooling
+- legacy `cold` schedules migrate to `very_cold`
+- legacy `warm` schedules migrate to `cold`
+- schedules created before `temp_condition` existed migrate to `always`
 
 ### Project Structure
 

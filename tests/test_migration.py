@@ -1,21 +1,25 @@
-"""Tests for config entry migration logic in __init__.py.
-
-Covers:
-1. Version 1 → rejected (returns False)
-2. Version 2.1 → 2.2: entity registry rename (everyone_away → presence)
-3. Already at version 2.2 → no migration needed
-4. Migration with no matching entity (fresh install)
-5. Migration callback only renames the presence entity, not others
-"""
+"""Tests for config entry migration logic in __init__.py."""
 
 import pytest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch, call
 
-from custom_components.heating_control import async_migrate_entry
+from custom_components.heating_control import (
+    _migrate_outdoor_temperature_config,
+    async_migrate_entry,
+)
 from custom_components.heating_control.const import (
     BINARY_SENSOR_EVERYONE_AWAY,
     BINARY_SENSOR_PRESENCE,
+    CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
+    CONF_SCHEDULES,
+    CONF_SCHEDULE_TEMP_CONDITION,
+    CONF_OUTDOOR_TEMP_THRESHOLD,
+    CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+    TEMP_CONDITION_ALWAYS,
+    TEMP_CONDITION_COLD,
+    TEMP_CONDITION_VERY_COLD,
+    TEMP_CONDITION_WARM,
 )
 
 
@@ -71,7 +75,7 @@ async def test_version_1_rejected():
 
 @pytest.mark.asyncio
 async def test_migration_2_1_to_2_2_renames_presence_entity():
-    """Migration from 2.1 to 2.2 should rename everyone_away → presence."""
+    """Migration from 2.1 should rename presence entity and persist thresholds."""
     entry = _make_config_entry(version=2, minor_version=1)
     hass = MagicMock()
 
@@ -90,9 +94,17 @@ async def test_migration_2_1_to_2_2_renames_presence_entity():
 
     assert result is True
 
-    # Verify async_update_entry was called to bump minor version
-    hass.config_entries.async_update_entry.assert_called_once_with(
-        entry, minor_version=2
+    update_calls = hass.config_entries.async_update_entry.call_args_list
+    assert update_calls[0] == call(entry, minor_version=2)
+    assert update_calls[1] == call(
+        entry,
+        minor_version=3,
+        data={
+            CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD: 5.0,
+            CONF_OUTDOOR_TEMP_THRESHOLD: 18.0,
+            CONF_OUTDOOR_TEMP_COOL_THRESHOLD: 25.0,
+            CONF_SCHEDULES: [],
+        },
     )
 
     # Verify the callback renames the correct entity
@@ -156,7 +168,7 @@ async def test_migration_2_1_to_2_2_ignores_other_entities():
 
 @pytest.mark.asyncio
 async def test_migration_2_1_to_2_2_no_matching_entity():
-    """Migration should succeed even if the old entity doesn't exist (fresh install)."""
+    """Migration should succeed even if the old entity doesn't exist."""
     entry = _make_config_entry(version=2, minor_version=1)
     hass = MagicMock()
 
@@ -175,9 +187,17 @@ async def test_migration_2_1_to_2_2_no_matching_entity():
     # Migration should still succeed
     assert result is True
 
-    # Version should still be bumped
-    hass.config_entries.async_update_entry.assert_called_once_with(
-        entry, minor_version=2
+    update_calls = hass.config_entries.async_update_entry.call_args_list
+    assert update_calls[0] == call(entry, minor_version=2)
+    assert update_calls[1] == call(
+        entry,
+        minor_version=3,
+        data={
+            CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD: 5.0,
+            CONF_OUTDOOR_TEMP_THRESHOLD: 18.0,
+            CONF_OUTDOOR_TEMP_COOL_THRESHOLD: 25.0,
+            CONF_SCHEDULES: [],
+        },
     )
 
     # Callback returns None for entities that don't match
@@ -190,14 +210,14 @@ async def test_migration_2_1_to_2_2_no_matching_entity():
 
 
 # ============================================================================
-# ALREADY AT VERSION 2.2 → NO MIGRATION
+# ALREADY AT VERSION 2.3 → NO MIGRATION
 # ============================================================================
 
 
 @pytest.mark.asyncio
-async def test_already_at_2_2_no_migration():
-    """Config entry already at 2.2 should not trigger any migration."""
-    entry = _make_config_entry(version=2, minor_version=2)
+async def test_already_at_2_3_no_migration():
+    """Config entry already at 2.3 should not trigger any migration."""
+    entry = _make_config_entry(version=2, minor_version=3)
     hass = MagicMock()
 
     with patch(
@@ -216,8 +236,8 @@ async def test_already_at_2_2_no_migration():
 
 @pytest.mark.asyncio
 async def test_future_minor_version_no_migration():
-    """Config entry at a future minor version (e.g. 2.3) should not trigger migration."""
-    entry = _make_config_entry(version=2, minor_version=3)
+    """Config entry at a future minor version should not trigger migration."""
+    entry = _make_config_entry(version=2, minor_version=4)
     hass = MagicMock()
 
     with patch(
@@ -290,3 +310,70 @@ async def test_migration_callback_uses_entry_id_in_unique_ids():
     )
     assert captured_callback(wrong_entry) is None
 
+
+def test_migrate_outdoor_temperature_config_preserves_existing_new_thresholds():
+    """Existing four-band threshold values should be preserved while filling missing ones."""
+    migrated = _migrate_outdoor_temperature_config(
+        {
+            CONF_OUTDOOR_TEMP_THRESHOLD: 12.0,
+            CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD: -3.0,
+        }
+    )
+
+    assert migrated[CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD] == -3.0
+    assert migrated[CONF_OUTDOOR_TEMP_THRESHOLD] == 12.0
+    assert migrated[CONF_OUTDOOR_TEMP_COOL_THRESHOLD] == 25.0
+
+
+def test_migrate_outdoor_temperature_config_reclassifies_legacy_threshold_and_conditions():
+    """Legacy two-band config should map onto very_cold/cold/mild/warm bands."""
+    migrated = _migrate_outdoor_temperature_config(
+        {
+            CONF_OUTDOOR_TEMP_THRESHOLD: 5.0,
+            CONF_SCHEDULES: [
+                {"id": "legacy-1", "name": "Legacy Schedule"},
+                {
+                    "id": "legacy-2",
+                    "name": "Legacy Warm",
+                    CONF_SCHEDULE_TEMP_CONDITION: TEMP_CONDITION_WARM,
+                },
+                {
+                    "id": "legacy-3",
+                    "name": "Legacy Cold",
+                    CONF_SCHEDULE_TEMP_CONDITION: TEMP_CONDITION_COLD,
+                },
+            ]
+        }
+    )
+
+    assert migrated[CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD] == 5.0
+    assert migrated[CONF_OUTDOOR_TEMP_THRESHOLD] == 18.0
+    assert migrated[CONF_OUTDOOR_TEMP_COOL_THRESHOLD] == 25.0
+
+    schedules = migrated[CONF_SCHEDULES]
+    assert schedules[0][CONF_SCHEDULE_TEMP_CONDITION] == TEMP_CONDITION_ALWAYS
+    assert schedules[1][CONF_SCHEDULE_TEMP_CONDITION] == TEMP_CONDITION_COLD
+    assert schedules[2][CONF_SCHEDULE_TEMP_CONDITION] == TEMP_CONDITION_VERY_COLD
+
+
+@pytest.mark.asyncio
+async def test_migration_2_2_to_2_3_persists_thresholds_in_options():
+    """Threshold migration should update options when the entry uses options storage."""
+    entry = _make_config_entry(version=2, minor_version=2)
+    entry.options = {CONF_OUTDOOR_TEMP_THRESHOLD: 8.0}
+    entry.data = {CONF_OUTDOOR_TEMP_THRESHOLD: 5.0}
+    hass = MagicMock()
+
+    result = await async_migrate_entry(hass, entry)
+
+    assert result is True
+    hass.config_entries.async_update_entry.assert_called_once_with(
+        entry,
+        minor_version=3,
+        options={
+            CONF_OUTDOOR_TEMP_THRESHOLD: 18.0,
+            CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD: 8.0,
+            CONF_OUTDOOR_TEMP_COOL_THRESHOLD: 25.0,
+            CONF_SCHEDULES: [],
+        },
+    )

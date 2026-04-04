@@ -10,7 +10,9 @@ from custom_components.heating_control.const import (
     CONF_AUTO_HEATING_ENABLED,
     CONF_CLIMATE_DEVICES,
     CONF_DEVICE_TRACKERS,
+    CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
     CONF_OUTDOOR_TEMP_SENSOR,
+    CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
     CONF_OUTDOOR_TEMP_THRESHOLD,
     CONF_SCHEDULES,
     CONF_SCHEDULE_DEVICES,
@@ -27,13 +29,17 @@ from custom_components.heating_control.const import (
     CONF_SCHEDULE_TEMP_CONDITION,
     CONF_SCHEDULE_TEMPERATURE,
     DEFAULT_FINAL_SETTLE,
+    DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD,
     DEFAULT_OUTDOOR_TEMP_HYSTERESIS,
+    DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
     DEFAULT_OUTDOOR_TEMP_THRESHOLD,
     DEFAULT_SCHEDULE_FAN_MODE,
     DEFAULT_SCHEDULE_HVAC_MODE,
     DEFAULT_SCHEDULE_TEMPERATURE,
     DEFAULT_SETTLE_SECONDS,
     TEMP_CONDITION_ALWAYS,
+    TEMP_CONDITION_MILD,
+    TEMP_CONDITION_VERY_COLD,
     TEMP_CONDITION_COLD,
     TEMP_CONDITION_WARM,
 )
@@ -1058,22 +1064,31 @@ def test_schedule_with_valid_per_schedule_trackers_not_home(monkeypatch, dummy_h
 # ────────────────────────────────────────────────────────────────────────────
 
 
-def _outdoor_config(schedules, *, sensor="sensor.outdoor_temp", threshold=5.0):
+def _outdoor_config(
+    schedules,
+    *,
+    sensor="sensor.outdoor_temp",
+    very_cold_threshold=DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
+    threshold=DEFAULT_OUTDOOR_TEMP_THRESHOLD,
+    cool_threshold=DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD,
+):
     """Return a config dict with outdoor temperature sensor and given schedules."""
     return {
         CONF_AUTO_HEATING_ENABLED: True,
         CONF_CLIMATE_DEVICES: ["climate.bedroom"],
         CONF_DEVICE_TRACKERS: [],
         CONF_OUTDOOR_TEMP_SENSOR: sensor,
+        CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD: very_cold_threshold,
         CONF_OUTDOOR_TEMP_THRESHOLD: threshold,
+        CONF_OUTDOOR_TEMP_COOL_THRESHOLD: cool_threshold,
         CONF_SCHEDULES: schedules,
     }
 
 
-def test_cold_schedule_active_when_outdoor_temp_below_threshold(monkeypatch, dummy_hass):
-    """Cold schedule should be active when outdoor temp < threshold."""
+def test_cold_schedule_active_when_outdoor_temp_below_heat_threshold(monkeypatch, dummy_hass):
+    """Cold schedule should be active when outdoor temp < heating threshold."""
     freeze_time(monkeypatch, 8, 0)
-    dummy_hass.states.set("sensor.outdoor_temp", DummyState("3.0", {}))
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("12.0", {}))
 
     schedule = base_schedule("Cold Morning", "07:00", "10:00", only_when_home=False,
                              devices=["climate.bedroom"])
@@ -1086,14 +1101,14 @@ def test_cold_schedule_active_when_outdoor_temp_below_threshold(monkeypatch, dum
     assert decision.temp_condition == TEMP_CONDITION_COLD
     assert decision.temp_condition_met is True
     assert decision.is_active is True
-    assert result.diagnostics.outdoor_temp == 3.0
+    assert result.diagnostics.outdoor_temp == 12.0
     assert result.diagnostics.outdoor_temp_state == "cold"
 
 
-def test_cold_schedule_inactive_when_outdoor_temp_above_threshold(monkeypatch, dummy_hass):
-    """Cold schedule should be inactive when outdoor temp >= threshold."""
+def test_cold_schedule_active_when_outdoor_temp_is_very_cold(monkeypatch, dummy_hass):
+    """Cold schedules should not match in the very cold band."""
     freeze_time(monkeypatch, 8, 0)
-    dummy_hass.states.set("sensor.outdoor_temp", DummyState("7.0", {}))
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("-2.0", {}))
 
     schedule = base_schedule("Cold Morning", "07:00", "10:00", only_when_home=False,
                              devices=["climate.bedroom"])
@@ -1105,19 +1120,19 @@ def test_cold_schedule_inactive_when_outdoor_temp_above_threshold(monkeypatch, d
     decision = result.schedule_decisions["Cold Morning"]
     assert decision.temp_condition_met is False
     assert decision.is_active is False
-    assert result.diagnostics.outdoor_temp_state == "warm"
+    assert result.diagnostics.outdoor_temp_state == "very_cold"
 
 
 def test_warm_schedule_active_when_outdoor_temp_above_threshold(monkeypatch, dummy_hass):
-    """Warm schedule should be active when outdoor temp >= threshold."""
+    """Warm schedule should be active when outdoor temp >= cooling threshold."""
     freeze_time(monkeypatch, 8, 0)
-    dummy_hass.states.set("sensor.outdoor_temp", DummyState("10.0", {}))
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("26.0", {}))
 
     schedule = base_schedule("Cooling", "07:00", "10:00", only_when_home=False,
                              devices=["climate.bedroom"], hvac_mode="cool")
     schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_WARM
 
-    coordinator = make_coordinator(dummy_hass, _outdoor_config([schedule]))
+    coordinator = make_coordinator(dummy_hass, _outdoor_config([schedule], cool_threshold=25.0))
     result = coordinator._calculate_heating_state()
 
     decision = result.schedule_decisions["Cooling"]
@@ -1127,20 +1142,58 @@ def test_warm_schedule_active_when_outdoor_temp_above_threshold(monkeypatch, dum
 
 
 def test_warm_schedule_inactive_when_outdoor_temp_below_threshold(monkeypatch, dummy_hass):
-    """Warm schedule should be inactive when outdoor temp < threshold."""
+    """Warm schedule should be inactive when outdoor temp is below cooling threshold."""
     freeze_time(monkeypatch, 8, 0)
-    dummy_hass.states.set("sensor.outdoor_temp", DummyState("2.0", {}))
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("20.0", {}))
 
     schedule = base_schedule("Cooling", "07:00", "10:00", only_when_home=False,
                              devices=["climate.bedroom"], hvac_mode="cool")
     schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_WARM
 
-    coordinator = make_coordinator(dummy_hass, _outdoor_config([schedule]))
+    coordinator = make_coordinator(dummy_hass, _outdoor_config([schedule], cool_threshold=25.0))
     result = coordinator._calculate_heating_state()
 
     decision = result.schedule_decisions["Cooling"]
     assert decision.temp_condition_met is False
     assert decision.is_active is False
+
+
+def test_very_cold_schedule_active_when_outdoor_temp_below_very_cold_threshold(monkeypatch, dummy_hass):
+    """Very cold schedules should only match below the very cold threshold."""
+    freeze_time(monkeypatch, 8, 0)
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("2.0", {}))
+
+    schedule = base_schedule("No Airco", "07:00", "10:00", only_when_home=False,
+                             devices=["climate.bedroom"], hvac_mode="off")
+    schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_VERY_COLD
+
+    coordinator = make_coordinator(dummy_hass, _outdoor_config([schedule], very_cold_threshold=5.0))
+    result = coordinator._calculate_heating_state()
+
+    decision = result.schedule_decisions["No Airco"]
+    assert decision.temp_condition == TEMP_CONDITION_VERY_COLD
+    assert decision.temp_condition_met is True
+    assert decision.is_active is True
+    assert result.diagnostics.outdoor_temp_state == "very_cold"
+
+
+def test_mild_schedule_active_between_heat_and_cool_thresholds(monkeypatch, dummy_hass):
+    """Mild schedule should be active in the neutral middle band."""
+    freeze_time(monkeypatch, 8, 0)
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("20.0", {}))
+
+    schedule = base_schedule("Idle", "07:00", "10:00", only_when_home=False,
+                             devices=["climate.bedroom"], hvac_mode="off")
+    schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_MILD
+
+    coordinator = make_coordinator(dummy_hass, _outdoor_config([schedule], threshold=18.0, cool_threshold=25.0))
+    result = coordinator._calculate_heating_state()
+
+    decision = result.schedule_decisions["Idle"]
+    assert decision.temp_condition == TEMP_CONDITION_MILD
+    assert decision.temp_condition_met is True
+    assert decision.is_active is True
+    assert result.diagnostics.outdoor_temp_state == "mild"
 
 
 def test_always_schedule_active_regardless_of_outdoor_temp(monkeypatch, dummy_hass):
@@ -1159,25 +1212,25 @@ def test_always_schedule_active_regardless_of_outdoor_temp(monkeypatch, dummy_ha
     assert result.schedule_decisions["AllWeather"].is_active is True
 
     # Active when warm
-    dummy_hass.states.set("sensor.outdoor_temp", DummyState("20.0", {}))
-    coordinator2 = make_coordinator(dummy_hass, _outdoor_config([schedule]))
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("30.0", {}))
+    coordinator2 = make_coordinator(dummy_hass, _outdoor_config([schedule], cool_threshold=25.0))
     result2 = coordinator2._calculate_heating_state()
     assert result2.schedule_decisions["AllWeather"].temp_condition_met is True
     assert result2.schedule_decisions["AllWeather"].is_active is True
 
 
-def test_schmitt_trigger_hysteresis_cold_to_warm(monkeypatch, dummy_hass):
-    """Cold→warm transition requires temp >= threshold + hysteresis (6°C)."""
+def test_schmitt_trigger_hysteresis_cold_to_mild(monkeypatch, dummy_hass):
+    """Cold→mild transition requires temp >= threshold + hysteresis."""
     freeze_time(monkeypatch, 8, 0)
 
     schedule = base_schedule("Cold Sched", "07:00", "10:00", only_when_home=False,
                              devices=["climate.bedroom"])
     schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_COLD
 
-    config = _outdoor_config([schedule], threshold=5.0)
+    config = _outdoor_config([schedule], very_cold_threshold=5.0, threshold=18.0, cool_threshold=25.0)
 
-    # Start in cold state (temp=3°C)
-    dummy_hass.states.set("sensor.outdoor_temp", DummyState("3.0", {}))
+    # Start in cold state (temp=10°C)
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("10.0", {}))
     coordinator = make_coordinator(dummy_hass, config)
     result1 = coordinator._calculate_heating_state()
     assert result1.diagnostics.outdoor_temp_state == "cold"
@@ -1185,32 +1238,32 @@ def test_schmitt_trigger_hysteresis_cold_to_warm(monkeypatch, dummy_hass):
     # Simulate saving previous state (as coordinator does between cycles)
     coordinator._previous_outdoor_temp_state = "cold"
 
-    # Temp rises to 5.5°C — still below threshold + hysteresis (6°C), should stay cold
-    dummy_hass.states.set("sensor.outdoor_temp", DummyState("5.5", {}))
+    # Temp rises to 18.5°C — still below threshold + hysteresis (19°C), should stay cold
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("18.5", {}))
     result2 = coordinator._calculate_heating_state()
     assert result2.diagnostics.outdoor_temp_state == "cold"
     assert result2.schedule_decisions["Cold Sched"].temp_condition_met is True
 
-    # Temp rises to 6.0°C — now at threshold + hysteresis, should switch to warm
+    # Temp rises to 19.0°C — now at threshold + hysteresis, should switch to mild
     coordinator._previous_outdoor_temp_state = "cold"
-    dummy_hass.states.set("sensor.outdoor_temp", DummyState("6.0", {}))
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("19.0", {}))
     result3 = coordinator._calculate_heating_state()
-    assert result3.diagnostics.outdoor_temp_state == "warm"
+    assert result3.diagnostics.outdoor_temp_state == "mild"
     assert result3.schedule_decisions["Cold Sched"].temp_condition_met is False
 
 
-def test_schmitt_trigger_hysteresis_warm_to_cold(monkeypatch, dummy_hass):
-    """Warm→cold transition requires temp < threshold (5°C), no hysteresis needed."""
+def test_schmitt_trigger_hysteresis_warm_to_mild(monkeypatch, dummy_hass):
+    """Warm→mild transition requires temp < cool threshold - hysteresis."""
     freeze_time(monkeypatch, 8, 0)
 
     schedule = base_schedule("Warm Sched", "07:00", "10:00", only_when_home=False,
                              devices=["climate.bedroom"], hvac_mode="cool")
     schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_WARM
 
-    config = _outdoor_config([schedule], threshold=5.0)
+    config = _outdoor_config([schedule], very_cold_threshold=5.0, threshold=18.0, cool_threshold=25.0)
 
-    # Start in warm state (temp=7°C)
-    dummy_hass.states.set("sensor.outdoor_temp", DummyState("7.0", {}))
+    # Start in warm state (temp=27°C)
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("27.0", {}))
     coordinator = make_coordinator(dummy_hass, config)
     result1 = coordinator._calculate_heating_state()
     assert result1.diagnostics.outdoor_temp_state == "warm"
@@ -1218,22 +1271,22 @@ def test_schmitt_trigger_hysteresis_warm_to_cold(monkeypatch, dummy_hass):
     # Simulate saving previous state
     coordinator._previous_outdoor_temp_state = "warm"
 
-    # Temp drops to 5.0°C — at threshold, still warm (needs < threshold)
-    dummy_hass.states.set("sensor.outdoor_temp", DummyState("5.0", {}))
+    # Temp drops to 24.5°C — still above cool threshold - hysteresis (24°C), stay warm
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("24.5", {}))
     result2 = coordinator._calculate_heating_state()
     assert result2.diagnostics.outdoor_temp_state == "warm"
     assert result2.schedule_decisions["Warm Sched"].temp_condition_met is True
 
-    # Temp drops to 4.9°C — below threshold, switches to cold
+    # Temp drops to 23.9°C — below cool threshold - hysteresis, switches to mild
     coordinator._previous_outdoor_temp_state = "warm"
-    dummy_hass.states.set("sensor.outdoor_temp", DummyState("4.9", {}))
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("23.9", {}))
     result3 = coordinator._calculate_heating_state()
-    assert result3.diagnostics.outdoor_temp_state == "cold"
+    assert result3.diagnostics.outdoor_temp_state == "mild"
     assert result3.schedule_decisions["Warm Sched"].temp_condition_met is False
 
 
-def test_sensor_unavailable_defaults_to_warm(monkeypatch, dummy_hass):
-    """When outdoor sensor is unavailable, default to 'warm' state."""
+def test_sensor_unavailable_defaults_to_mild(monkeypatch, dummy_hass):
+    """When outdoor sensor is unavailable, default to 'mild' state."""
     freeze_time(monkeypatch, 8, 0)
     # Set sensor to unavailable state
     dummy_hass.states.set("sensor.outdoor_temp", DummyState("unavailable", {}))
@@ -1242,23 +1295,29 @@ def test_sensor_unavailable_defaults_to_warm(monkeypatch, dummy_hass):
                                   devices=["climate.bedroom"])
     cold_schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_COLD
 
+    mild_schedule = base_schedule("Idle", "07:00", "10:00", only_when_home=False,
+                                  devices=["climate.bedroom"], hvac_mode="off")
+    mild_schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_MILD
+
     warm_schedule = base_schedule("Cool", "07:00", "10:00", only_when_home=False,
                                   devices=["climate.bedroom"], hvac_mode="cool")
     warm_schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_WARM
 
-    coordinator = make_coordinator(dummy_hass, _outdoor_config([cold_schedule, warm_schedule]))
+    coordinator = make_coordinator(dummy_hass, _outdoor_config([cold_schedule, mild_schedule, warm_schedule]))
     result = coordinator._calculate_heating_state()
 
     assert result.diagnostics.outdoor_temp is None
-    assert result.diagnostics.outdoor_temp_state == "warm"
-    # Cold schedule should be inactive (warm default)
+    assert result.diagnostics.outdoor_temp_state == "mild"
+    # Cold schedule should be inactive (mild default)
     assert result.schedule_decisions["Heat"].temp_condition_met is False
-    # Warm schedule should be active (warm default)
-    assert result.schedule_decisions["Cool"].temp_condition_met is True
+    # Mild schedule should be active (mild default)
+    assert result.schedule_decisions["Idle"].temp_condition_met is True
+    # Warm schedule should be inactive
+    assert result.schedule_decisions["Cool"].temp_condition_met is False
 
 
-def test_no_sensor_configured_defaults_to_warm(monkeypatch, dummy_hass):
-    """When no outdoor sensor is configured, default to 'warm' state."""
+def test_no_sensor_configured_defaults_to_mild(monkeypatch, dummy_hass):
+    """When no outdoor sensor is configured, default to 'mild' state."""
     freeze_time(monkeypatch, 8, 0)
 
     cold_schedule = base_schedule("Heat", "07:00", "10:00", only_when_home=False,
@@ -1277,13 +1336,13 @@ def test_no_sensor_configured_defaults_to_warm(monkeypatch, dummy_hass):
     result = coordinator._calculate_heating_state()
 
     assert result.diagnostics.outdoor_temp is None
-    assert result.diagnostics.outdoor_temp_state == "warm"
+    assert result.diagnostics.outdoor_temp_state == "mild"
     assert result.schedule_decisions["Heat"].temp_condition_met is False
     assert result.schedule_decisions["Heat"].is_active is False
 
 
-def test_sensor_invalid_value_defaults_to_warm(monkeypatch, dummy_hass):
-    """When outdoor sensor has non-numeric value, default to 'warm' state."""
+def test_sensor_invalid_value_defaults_to_mild(monkeypatch, dummy_hass):
+    """When outdoor sensor has non-numeric value, default to 'mild' state."""
     freeze_time(monkeypatch, 8, 0)
     dummy_hass.states.set("sensor.outdoor_temp", DummyState("not_a_number", {}))
 
@@ -1295,14 +1354,14 @@ def test_sensor_invalid_value_defaults_to_warm(monkeypatch, dummy_hass):
     result = coordinator._calculate_heating_state()
 
     assert result.diagnostics.outdoor_temp is None
-    assert result.diagnostics.outdoor_temp_state == "warm"
+    assert result.diagnostics.outdoor_temp_state == "mild"
     assert result.schedule_decisions["Heat"].temp_condition_met is False
 
 
 def test_mixed_temp_conditions_same_time_window(monkeypatch, dummy_hass):
     """Cold and warm schedules in the same time window, only the right one activates."""
     freeze_time(monkeypatch, 8, 0)
-    dummy_hass.states.set("sensor.outdoor_temp", DummyState("3.0", {}))
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("12.0", {}))
 
     cold_schedule = base_schedule("Heating", "07:00", "10:00", only_when_home=False,
                                   devices=["climate.bedroom"])
@@ -1312,7 +1371,7 @@ def test_mixed_temp_conditions_same_time_window(monkeypatch, dummy_hass):
                                   devices=["climate.bedroom"], hvac_mode="cool")
     warm_schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_WARM
 
-    coordinator = make_coordinator(dummy_hass, _outdoor_config([cold_schedule, warm_schedule]))
+    coordinator = make_coordinator(dummy_hass, _outdoor_config([cold_schedule, warm_schedule], cool_threshold=25.0))
     result = coordinator._calculate_heating_state()
 
     assert result.schedule_decisions["Heating"].is_active is True
@@ -1322,3 +1381,24 @@ def test_mixed_temp_conditions_same_time_window(monkeypatch, dummy_hass):
     device = result.device_decisions["climate.bedroom"]
     assert device.should_be_active is True
     assert device.hvac_mode == "heat"
+
+
+def test_legacy_not_cold_condition_still_matches_above_very_cold_threshold(monkeypatch, dummy_hass):
+    """Legacy not_cold remains supported as a compatibility alias."""
+    freeze_time(monkeypatch, 8, 0)
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("12.0", {}))
+
+    schedule = base_schedule("Legacy", "07:00", "10:00", only_when_home=False,
+                             devices=["climate.bedroom"])
+    schedule[CONF_SCHEDULE_TEMP_CONDITION] = "not_cold"
+
+    coordinator = make_coordinator(
+        dummy_hass,
+        _outdoor_config([schedule], very_cold_threshold=5.0, threshold=18.0, cool_threshold=25.0),
+    )
+    result = coordinator._calculate_heating_state()
+
+    decision = result.schedule_decisions["Legacy"]
+    assert decision.temp_condition_met is True
+    assert decision.is_active is True
+    assert result.diagnostics.outdoor_temp_state == "cold"

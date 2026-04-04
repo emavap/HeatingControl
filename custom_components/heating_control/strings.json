@@ -8,7 +8,9 @@
           "device_trackers": "Device Trackers to Observe (optional)",
           "automatic_heating_enabled": "Enable Automatic Heating",
           "outdoor_temp_sensor": "Outdoor Temperature Sensor (optional)",
-          "outdoor_temp_threshold": "Temperature Threshold (°C)"
+          "outdoor_temp_very_cold_threshold": "Very Cold Threshold (°C)",
+          "outdoor_temp_threshold": "Heating Threshold (°C)",
+          "outdoor_temp_cool_threshold": "Cooling Threshold (°C)"
         }
       },
       "select_devices": {
@@ -51,6 +53,8 @@
       "empty_schedule_name": "Schedule name cannot be empty",
       "no_devices_selected": "Please select at least one device for this schedule",
       "duplicate_schedule_name": "A schedule with this name already exists"
+      ,
+      "invalid_outdoor_temp_thresholds": "Thresholds must be ordered as very cold < heating < cooling"
     },
     "abort": {
       "already_configured": "Heating Control is already configured"
@@ -65,7 +69,9 @@
           "device_trackers": "Device Trackers to Observe (optional)",
           "automatic_heating_enabled": "Enable Automatic Heating",
           "outdoor_temp_sensor": "Outdoor Temperature Sensor (optional)",
-          "outdoor_temp_threshold": "Temperature Threshold (°C)"
+          "outdoor_temp_very_cold_threshold": "Very Cold Threshold (°C)",
+          "outdoor_temp_threshold": "Heating Threshold (°C)",
+          "outdoor_temp_cool_threshold": "Cooling Threshold (°C)"
         }
       },
       "select_devices": {
@@ -134,6 +140,8 @@
       "empty_schedule_name": "Schedule name cannot be empty",
       "no_devices_selected": "Please select at least one device for this schedule",
       "duplicate_schedule_name": "A schedule with this name already exists"
+      ,
+      "invalid_outdoor_temp_thresholds": "Thresholds must be ordered as very cold < heating < cooling"
     }
   }
 }

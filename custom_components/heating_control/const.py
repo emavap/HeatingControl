@@ -8,7 +8,9 @@ __all__ = [
     "CONF_AUTO_HEATING_ENABLED",
     "CONF_DISABLED_DEVICES",
     "CONF_OUTDOOR_TEMP_SENSOR",
+    "CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD",
     "CONF_OUTDOOR_TEMP_THRESHOLD",
+    "CONF_OUTDOOR_TEMP_COOL_THRESHOLD",
     # Configuration keys - Schedules
     "CONF_SCHEDULES",
     "CONF_SCHEDULE_ID",
@@ -31,7 +33,10 @@ __all__ = [
     "DEFAULT_OFF_TEMPERATURE",
     # Temperature condition values
     "TEMP_CONDITION_ALWAYS",
+    "TEMP_CONDITION_NOT_COLD",
+    "TEMP_CONDITION_VERY_COLD",
     "TEMP_CONDITION_COLD",
+    "TEMP_CONDITION_MILD",
     "TEMP_CONDITION_WARM",
     "TEMP_CONDITION_OPTIONS",
     # Default values
@@ -41,7 +46,9 @@ __all__ = [
     "DEFAULT_SCHEDULE_FAN_MODE",
     "DEFAULT_SCHEDULE_HVAC_MODE",
     "DEFAULT_SCHEDULE_AWAY_HVAC_MODE",
+    "DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD",
     "DEFAULT_OUTDOOR_TEMP_THRESHOLD",
+    "DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD",
     "DEFAULT_OUTDOOR_TEMP_HYSTERESIS",
     "TEMPERATURE_MIN",
     "TEMPERATURE_MAX",
@@ -99,7 +106,9 @@ CONF_DEVICE_TRACKERS = "device_trackers"
 CONF_AUTO_HEATING_ENABLED = "automatic_heating_enabled"
 CONF_DISABLED_DEVICES = "disabled_devices"
 CONF_OUTDOOR_TEMP_SENSOR = "outdoor_temp_sensor"
+CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD = "outdoor_temp_very_cold_threshold"
 CONF_OUTDOOR_TEMP_THRESHOLD = "outdoor_temp_threshold"
+CONF_OUTDOOR_TEMP_COOL_THRESHOLD = "outdoor_temp_cool_threshold"
 
 # Configuration keys - Schedules
 CONF_SCHEDULES = "schedules"
@@ -127,14 +136,20 @@ DEFAULT_OFF_TEMPERATURE = 10.0
 
 # Temperature condition values (for outdoor temperature-based schedule selection)
 TEMP_CONDITION_ALWAYS = "always"
+TEMP_CONDITION_NOT_COLD = "not_cold"
+TEMP_CONDITION_VERY_COLD = "very_cold"
 TEMP_CONDITION_COLD = "cold"
+TEMP_CONDITION_MILD = "mild"
 TEMP_CONDITION_WARM = "warm"
 
 # Temperature condition selector options for config flow
 TEMP_CONDITION_OPTIONS = [
     {"label": "Always (no condition)", "value": "always"},
-    {"label": "Cold only (outdoor temp < threshold)", "value": "cold"},
-    {"label": "Warm only (outdoor temp ≥ threshold)", "value": "warm"},
+    {"label": "Very cold only (outdoor temp < very cold threshold)", "value": "very_cold"},
+    {"label": "Cold only (between very cold and heating thresholds)", "value": "cold"},
+    {"label": "Mild only (between heating and cooling thresholds)", "value": "mild"},
+    {"label": "Warm only (outdoor temp ≥ cooling threshold)", "value": "warm"},
+    {"label": "Legacy: above very cold threshold", "value": "not_cold"},
 ]
 
 # Default values
@@ -144,11 +159,14 @@ DEFAULT_SCHEDULE_TEMPERATURE = 20.0
 DEFAULT_SCHEDULE_FAN_MODE = "auto"
 DEFAULT_SCHEDULE_HVAC_MODE = "heat"
 DEFAULT_SCHEDULE_AWAY_HVAC_MODE = "off"
-DEFAULT_OUTDOOR_TEMP_THRESHOLD = 5.0  # °C - default threshold for cold/warm mode (migration default)
+DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD = 5.0  # °C - below this, use the very cold strategy
+DEFAULT_OUTDOOR_TEMP_THRESHOLD = 18.0  # °C - heating threshold between cold and mild
+DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD = 25.0  # °C - cooling threshold between mild and warm
 # Hysteresis for outdoor temperature threshold (Schmitt trigger)
 # Prevents rapid switching when temperature hovers around threshold
-# cold→warm: requires temp >= threshold + hysteresis
-# warm→cold: requires temp < threshold
+# very_cold→cold: requires temp >= very_cold threshold + hysteresis
+# cold→mild: requires temp >= heating threshold + hysteresis
+# warm→mild: requires temp < cooling threshold - hysteresis
 DEFAULT_OUTDOOR_TEMP_HYSTERESIS = 1.0  # °C
 
 # Temperature range for schedule configuration (°C)
