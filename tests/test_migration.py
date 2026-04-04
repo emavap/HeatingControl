@@ -78,6 +78,8 @@ async def test_migration_2_1_to_2_2_renames_presence_entity():
     """Migration from 2.1 should rename presence entity and persist thresholds."""
     entry = _make_config_entry(version=2, minor_version=1)
     hass = MagicMock()
+    registry = MagicMock()
+    registry.async_is_registered.return_value = False
 
     # Track what async_migrate_entries receives
     captured_callback = None
@@ -89,6 +91,9 @@ async def test_migration_2_1_to_2_2_renames_presence_entity():
     with patch(
         "custom_components.heating_control.er.async_migrate_entries",
         side_effect=fake_migrate_entries,
+    ), patch(
+        "custom_components.heating_control.er.async_get",
+        return_value=registry,
     ):
         result = await async_migrate_entry(hass, entry)
 
@@ -122,6 +127,43 @@ async def test_migration_2_1_to_2_2_renames_presence_entity():
     assert updates is not None
     assert updates["new_unique_id"] == new_unique_id
     assert updates["new_entity_id"] == "binary_sensor.heating_control_presence"
+
+
+@pytest.mark.asyncio
+async def test_migration_2_1_to_2_2_skips_entity_id_rename_when_target_exists():
+    """Migration should keep going if the target entity_id is already registered."""
+    entry = _make_config_entry(version=2, minor_version=1)
+    hass = MagicMock()
+    registry = MagicMock()
+    registry.async_is_registered.return_value = True
+
+    captured_callback = None
+
+    async def fake_migrate_entries(hass_arg, config_entry_id, cb):
+        nonlocal captured_callback
+        captured_callback = cb
+
+    with patch(
+        "custom_components.heating_control.er.async_migrate_entries",
+        side_effect=fake_migrate_entries,
+    ), patch(
+        "custom_components.heating_control.er.async_get",
+        return_value=registry,
+    ):
+        result = await async_migrate_entry(hass, entry)
+
+    assert result is True
+    assert captured_callback is not None
+
+    updates = captured_callback(
+        _make_registry_entry(
+            entity_id="binary_sensor.heating_control_everyone_away",
+            unique_id=f"test_entry_01_{BINARY_SENSOR_EVERYONE_AWAY}",
+        )
+    )
+    assert updates == {
+        "new_unique_id": f"test_entry_01_{BINARY_SENSOR_PRESENCE}",
+    }
 
 
 @pytest.mark.asyncio

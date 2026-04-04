@@ -106,6 +106,8 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         old_unique_id = f"{entry.entry_id}_{BINARY_SENSOR_EVERYONE_AWAY}"
         new_unique_id = f"{entry.entry_id}_{BINARY_SENSOR_PRESENCE}"
+        target_entity_id = "binary_sensor.heating_control_presence"
+        entity_registry = er.async_get(hass)
 
         @callback
         def _update_presence_entity(
@@ -113,10 +115,10 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ) -> dict[str, str] | None:
             """Rename the everyone_away entity to presence."""
             if entity_entry.unique_id == old_unique_id:
-                return {
-                    "new_unique_id": new_unique_id,
-                    "new_entity_id": "binary_sensor.heating_control_presence",
-                }
+                updates: dict[str, str] = {"new_unique_id": new_unique_id}
+                if not entity_registry.async_is_registered(target_entity_id):
+                    updates["new_entity_id"] = target_entity_id
+                return updates
             return None
 
         await er.async_migrate_entries(hass, entry.entry_id, _update_presence_entity)
