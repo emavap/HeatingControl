@@ -80,6 +80,7 @@ async def test_migration_2_1_to_2_2_renames_presence_entity():
     hass = MagicMock()
     registry = MagicMock()
     registry.async_is_registered.return_value = False
+    registry.async_get_entity_id.return_value = None
 
     # Track what async_migrate_entries receives
     captured_callback = None
@@ -136,6 +137,7 @@ async def test_migration_2_1_to_2_2_skips_entity_id_rename_when_target_exists():
     hass = MagicMock()
     registry = MagicMock()
     registry.async_is_registered.return_value = True
+    registry.async_get_entity_id.return_value = None
 
     captured_callback = None
 
@@ -164,6 +166,45 @@ async def test_migration_2_1_to_2_2_skips_entity_id_rename_when_target_exists():
     assert updates == {
         "new_unique_id": f"test_entry_01_{BINARY_SENSOR_PRESENCE}",
     }
+
+
+@pytest.mark.asyncio
+async def test_migration_2_1_to_2_2_removes_duplicate_legacy_presence_entry():
+    """Migration should remove the stale legacy entity when the new unique_id already exists."""
+    entry = _make_config_entry(version=2, minor_version=1)
+    hass = MagicMock()
+    registry = MagicMock()
+    registry.async_is_registered.return_value = True
+    registry.async_get_entity_id.return_value = "binary_sensor.heating_control_presence"
+
+    captured_callback = None
+
+    async def fake_migrate_entries(hass_arg, config_entry_id, cb):
+        nonlocal captured_callback
+        captured_callback = cb
+
+    with patch(
+        "custom_components.heating_control.er.async_migrate_entries",
+        side_effect=fake_migrate_entries,
+    ), patch(
+        "custom_components.heating_control.er.async_get",
+        return_value=registry,
+    ):
+        result = await async_migrate_entry(hass, entry)
+
+    assert result is True
+    assert captured_callback is not None
+
+    updates = captured_callback(
+        _make_registry_entry(
+            entity_id="binary_sensor.heating_control_everyone_away",
+            unique_id=f"test_entry_01_{BINARY_SENSOR_EVERYONE_AWAY}",
+        )
+    )
+    assert updates is None
+    registry.async_remove.assert_called_once_with(
+        "binary_sensor.heating_control_everyone_away"
+    )
 
 
 @pytest.mark.asyncio
@@ -321,6 +362,9 @@ async def test_migration_callback_uses_entry_id_in_unique_ids():
     custom_entry_id = "01ABCDEF"
     entry = _make_config_entry(entry_id=custom_entry_id, version=2, minor_version=1)
     hass = MagicMock()
+    registry = MagicMock()
+    registry.async_get_entity_id.return_value = None
+    registry.async_is_registered.return_value = False
 
     captured_callback = None
 
@@ -331,6 +375,9 @@ async def test_migration_callback_uses_entry_id_in_unique_ids():
     with patch(
         "custom_components.heating_control.er.async_migrate_entries",
         side_effect=fake_migrate_entries,
+    ), patch(
+        "custom_components.heating_control.er.async_get",
+        return_value=registry,
     ):
         await async_migrate_entry(hass, entry)
 

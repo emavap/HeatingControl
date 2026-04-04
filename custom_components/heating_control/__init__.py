@@ -115,6 +115,18 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ) -> dict[str, str] | None:
             """Rename the everyone_away entity to presence."""
             if entity_entry.unique_id == old_unique_id:
+                # If the new unique ID already exists, this is a duplicate stale
+                # legacy entry from a previously partial migration. Remove it.
+                if entity_registry.async_get_entity_id(
+                    "binary_sensor", DOMAIN, new_unique_id
+                ):
+                    _LOGGER.warning(
+                        "Removing duplicate legacy presence entity %s during migration",
+                        entity_entry.entity_id,
+                    )
+                    entity_registry.async_remove(entity_entry.entity_id)
+                    return None
+
                 updates: dict[str, str] = {"new_unique_id": new_unique_id}
                 if not entity_registry.async_is_registered(target_entity_id):
                     updates["new_entity_id"] = target_entity_id
