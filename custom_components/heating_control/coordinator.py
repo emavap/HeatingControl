@@ -135,6 +135,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             settle_seconds=DEFAULT_SETTLE_SECONDS,
             final_settle=DEFAULT_FINAL_SETTLE,
             device_off_temperatures=device_off_temperatures,
+            status_changed_callback=self.async_request_refresh,
         )
         # Track schedule states including settings (not just is_active)
         # Key: schedule_id, Value: (is_active, hvac_mode, target_temp, target_fan)
@@ -142,7 +143,10 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         self._previous_presence_state: Optional[bool] = None
         # Track outdoor temperature state for Schmitt trigger hysteresis.
         # Prevents rapid switching between very_cold/cold/mild/warm bands.
+        # This is the last valid band and is retained during sensor outages.
         self._previous_outdoor_temp_state: Optional[str] = None
+        self._previous_outdoor_temp_status: Optional[str] = None
+        self._outdoor_temp_fault_active = False
         self._force_update = False
 
         # Counter for "soft updates" in progress (schedule/device toggles).
@@ -155,6 +159,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         self._last_update_complete: Optional[float] = None
         self._last_update_duration: Optional[float] = None
         self._timed_out_devices: set[str] = set()
+        self._control_issues: tuple[str, ...] = tuple()
+        self._unconfirmed_devices: tuple[str, ...] = tuple()
         self._update_cycle_timed_out: bool = False
 
         super().__init__(
@@ -273,6 +279,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 snapshot.device_decisions.values()
             )
             self._timed_out_devices = set(timed_out_devices)
+            self._control_issues = self._controller.control_issues
+            self._unconfirmed_devices = self._controller.unconfirmed_devices
 
             if timed_out_devices:
                 device_count = len(snapshot.device_decisions)
@@ -299,6 +307,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 "No state transitions, skipping control application (preserving manual changes)"
             )
             self._timed_out_devices = set()
+            self._control_issues = self._controller.control_issues
+            self._unconfirmed_devices = self._controller.unconfirmed_devices
 
         self._update_previous_states(snapshot)
 
@@ -355,17 +365,21 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             )
             return (True, True)
 
-        # Detect outdoor temperature state changes (very_cold/cold/mild/warm)
-        # This triggers control application to turn off devices when schedules become inactive
-        current_outdoor_state = snapshot.diagnostics.outdoor_temp_state
+        # Only a change to the band used for schedule evaluation should apply
+        # control.  A sensor outage is reported as ``unavailable`` while the
+        # previous valid band remains in force, so an outage/recovery alone
+        # must not overwrite a manual HVAC adjustment.
+        current_outdoor_status = snapshot.diagnostics.outdoor_temp_state
+        previous_outdoor_band = self._previous_outdoor_temp_state
         if (
-            self._previous_outdoor_temp_state is not None
-            and current_outdoor_state != self._previous_outdoor_temp_state
+            current_outdoor_status != "unavailable"
+            and previous_outdoor_band is not None
+            and current_outdoor_status != previous_outdoor_band
         ):
             _LOGGER.info(
-                "Outdoor temperature state changed: %s -> %s",
-                self._previous_outdoor_temp_state,
-                current_outdoor_state,
+                "Outdoor temperature schedule band changed: %s -> %s",
+                previous_outdoor_band,
+                current_outdoor_status,
             )
             return (True, True)
 
@@ -452,10 +466,14 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         """Update stored state for next cycle comparisons.
 
         Stores full schedule state tuple: (is_active, hvac_mode, target_temp, target_fan)
-        Also stores outdoor temperature state for Schmitt trigger hysteresis.
+        Stores the last valid outdoor state for Schmitt trigger hysteresis and
+        the reported state separately, so outages remain visible to users.
         """
         self._previous_presence_state = snapshot.anyone_home
-        self._previous_outdoor_temp_state = snapshot.diagnostics.outdoor_temp_state
+        outdoor_temp_state = snapshot.diagnostics.outdoor_temp_state
+        self._previous_outdoor_temp_status = outdoor_temp_state
+        if outdoor_temp_state in {"very_cold", "cold", "mild", "warm"}:
+            self._previous_outdoor_temp_state = outdoor_temp_state
         self._previous_schedule_states = {
             schedule_id: (
                 decision.is_active,
@@ -492,6 +510,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             active_devices=snapshot.diagnostics.active_devices,
             last_update_duration=self._last_update_duration,
             timed_out_devices=tuple(self._timed_out_devices),
+            control_issues=self._control_issues,
+            unconfirmed_devices=self._unconfirmed_devices,
             watchdog_status=watchdog_status,
             outdoor_temp=snapshot.diagnostics.outdoor_temp,
             outdoor_temp_state=snapshot.diagnostics.outdoor_temp_state,
@@ -688,7 +708,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         auto_heating_enabled = config.get(CONF_AUTO_HEATING_ENABLED, True)
 
         # Get outdoor temperature state for conditional schedules
-        outdoor_temp, outdoor_temp_state = self._get_outdoor_temp_state(config)
+        outdoor_temp, outdoor_temp_status, outdoor_temp_state = self._get_outdoor_temp_state(config)
 
         schedule_decisions, device_builders, devices_with_schedules = self._evaluate_schedules(
             config,
@@ -717,7 +737,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 dec.should_be_active for dec in device_decisions.values()
             ),
             outdoor_temp=outdoor_temp,
-            outdoor_temp_state=outdoor_temp_state,
+            outdoor_temp_state=outdoor_temp_status,
         )
 
         return HeatingStateSnapshot(
@@ -828,13 +848,20 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             return "warm"
         return "mild"
 
-    def _get_outdoor_temp_state(self, config: Dict[str, Any]) -> Tuple[Optional[float], str]:
+    def _get_outdoor_temp_state(
+        self, config: Dict[str, Any]
+    ) -> Tuple[Optional[float], str, str]:
         """Get outdoor temperature and determine the current outdoor band.
 
         Returns:
-            Tuple of (outdoor_temp, temp_state) where temp_state is one of
-            "very_cold", "cold", "mild", or "warm".
-            If sensor is unavailable, returns (None, "mild") as a safe default.
+            Tuple of (outdoor_temp, reported_state, schedule_state). Both
+            states are one of "very_cold", "cold", "mild", "warm", or
+            "unavailable". During an outage, the reported state remains
+            "unavailable" while schedule evaluation retains the last valid
+            band, if one exists.
+            If a configured sensor is temporarily unavailable, retain the last
+            valid band so its schedules are not changed by a sensor fault. If
+            there is no prior valid reading, conditional schedules are inactive.
         """
         sensor_entity = config.get(CONF_OUTDOOR_TEMP_SENSOR)
         very_cold_threshold, cold_threshold, cool_threshold = self._resolve_outdoor_temp_thresholds(config)
@@ -843,25 +870,18 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         if not sensor_entity:
             # No sensor configured - fall back to the neutral band.
             _LOGGER.debug("No outdoor temperature sensor configured")
-            return None, "mild"
+            return None, "mild", "mild"
 
         state = self.hass.states.get(sensor_entity)
         if not state or state.state in (STATE_UNKNOWN, STATE_UNAVAILABLE):
-            _LOGGER.warning(
-                "Outdoor temperature sensor %s is unavailable, defaulting to 'mild' state",
-                sensor_entity,
-            )
-            return None, "mild"
+            return self._handle_unavailable_outdoor_temp(sensor_entity, "unavailable", "unavailable")
 
         try:
             outdoor_temp = float(state.state)
         except (ValueError, TypeError):
-            _LOGGER.warning(
-                "Outdoor temperature sensor %s has invalid value '%s', defaulting to 'mild' state",
-                sensor_entity,
-                state.state,
-            )
-            return None, "mild"
+            return self._handle_unavailable_outdoor_temp(sensor_entity, state.state, "invalid")
+
+        self._outdoor_temp_fault_active = False
 
         # Schmitt trigger logic with hysteresis
         previous_state = self._previous_outdoor_temp_state
@@ -920,7 +940,27 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 temp_state,
             )
 
-        return outdoor_temp, temp_state
+        return outdoor_temp, temp_state, temp_state
+
+    def _handle_unavailable_outdoor_temp(
+        self, sensor_entity: str, value: object, fault_kind: str
+    ) -> Tuple[Optional[float], str, str]:
+        """Report a sensor fault while retaining the last valid schedule band."""
+        previous_state = self._previous_outdoor_temp_state
+        valid_bands = {"very_cold", "cold", "mild", "warm"}
+        if not getattr(self, "_outdoor_temp_fault_active", False):
+            _LOGGER.warning(
+                "Outdoor temperature sensor %s is %s (%s)",
+                sensor_entity,
+                fault_kind,
+                value,
+            )
+        self._outdoor_temp_fault_active = True
+
+        if previous_state in valid_bands:
+            return None, "unavailable", previous_state
+
+        return None, "unavailable", "unavailable"
 
     def _evaluate_schedules(
         self,
@@ -1510,7 +1550,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         self.hass.async_create_task(_background_refresh())
 
     async def async_set_master_enabled(self, enabled: bool) -> None:
-        """Enable or disable automatic heating control globally.
+        """Enable or disable automatic climate control globally.
 
         When disabled:
         - All schedules stop controlling devices

@@ -48,7 +48,7 @@ async def async_setup_entry(
 
     entities: List[Union[MasterEnableSwitch, ScheduleEnableSwitch, DeviceEnableSwitch]] = []
 
-    # Add master enable switch (All Heating on/off)
+    # Add master enable switch (automatic climate control on/off)
     entities.append(MasterEnableSwitch(coordinator, entry))
 
     # Add schedule enable switches
@@ -451,7 +451,7 @@ class DeviceEnableSwitch(BaseEnableSwitch):
 
 
 class MasterEnableSwitch(BaseEnableSwitch):
-    """Master switch that enables or disables all automatic heating control.
+    """Master switch that enables or disables all automatic climate control.
 
     When turned OFF:
     - All schedules stop controlling devices
@@ -478,11 +478,11 @@ class MasterEnableSwitch(BaseEnableSwitch):
     @property
     def name(self) -> str:
         """Return the display name of the switch."""
-        return "All Heating"
+        return "Automatic Climate Control"
 
     @property
     def is_on(self) -> bool:
-        """Return True if automatic heating control is enabled."""
+        """Return True if automatic climate control is enabled."""
         if self._pending_enabled_state is not None:
             return self._pending_enabled_state
 

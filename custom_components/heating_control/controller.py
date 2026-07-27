@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import math
 from dataclasses import dataclass
-from typing import Dict, Iterable, Optional
+from typing import Awaitable, Callable, Dict, Iterable, Optional
 
 __all__ = ["ClimateController"]
 
@@ -37,6 +39,7 @@ class ClimateController:
         settle_seconds: int,
         final_settle: int,
         device_off_temperatures: Optional[Dict[str, float]] = None,
+        status_changed_callback: Optional[Callable[[], Awaitable[None] | None]] = None,
     ) -> None:
         self._hass = hass
         self._settle_seconds = settle_seconds
@@ -45,6 +48,20 @@ class ClimateController:
         self._history: Dict[str, _DeviceCommandState] = {}
         self._timed_out_devices: set[str] = set()  # Use set to prevent duplicates
         self._force_refresh_devices: set[str] = set()  # Devices that need history ignored
+        self._control_issues: dict[str, str] = {}
+        self._unconfirmed_devices: set[str] = set()
+        self._observation_generations: dict[str, int] = {}
+        self._status_changed_callback = status_changed_callback
+
+    @property
+    def control_issues(self) -> tuple[str, ...]:
+        """Return current per-device validation and observed-state issues."""
+        return tuple(f"{entity_id}: {issue}" for entity_id, issue in sorted(self._control_issues.items()))
+
+    @property
+    def unconfirmed_devices(self) -> tuple[str, ...]:
+        """Return devices awaiting observed-state confirmation."""
+        return tuple(sorted(self._unconfirmed_devices))
 
     def clear_history(self) -> None:
         """Clear command history for all devices.
@@ -56,6 +73,8 @@ class ClimateController:
         """
         _LOGGER.debug("Clearing controller command history for all devices")
         self._history.clear()
+        for entity_id in self._unconfirmed_devices.copy():
+            self._invalidate_observation(entity_id)
 
     def update_device_off_temperatures(
         self, device_off_temperatures: Dict[str, float]
@@ -83,6 +102,9 @@ class ClimateController:
         # Collect current device IDs and clean up orphaned devices
         current_devices = {d.entity_id for d in decisions_list}
         self._force_refresh_devices &= current_devices  # Set intersection
+        for entity_id in set(self._observation_generations) - current_devices:
+            self._invalidate_observation(entity_id)
+            self._control_issues.pop(entity_id, None)
 
         # Clean up history for devices no longer in configuration
         orphaned_devices = set(self._history.keys()) - current_devices
@@ -182,6 +204,54 @@ class ClimateController:
             effective_hvac_mode = hvac_mode
             effective_temp = target_temp
 
+        supported_modes = state.attributes.get("hvac_modes")
+        if supported_modes is not None and effective_hvac_mode not in supported_modes:
+            self._record_control_issue(
+                entity_id,
+                f"does not support HVAC mode '{effective_hvac_mode}'",
+            )
+            return
+
+        if effective_temp is not None:
+            if not math.isfinite(effective_temp):
+                self._record_control_issue(entity_id, "target temperature is not finite")
+                return
+            min_temp = state.attributes.get("min_temp")
+            max_temp = state.attributes.get("max_temp")
+            try:
+                min_temp = float(min_temp) if min_temp is not None else None
+                max_temp = float(max_temp) if max_temp is not None else None
+            except (TypeError, ValueError):
+                self._record_control_issue(
+                    entity_id,
+                    "has invalid advertised temperature limits",
+                )
+                return
+            if (
+                min_temp is not None and not math.isfinite(min_temp)
+            ) or (
+                max_temp is not None and not math.isfinite(max_temp)
+            ):
+                self._record_control_issue(
+                    entity_id,
+                    "has invalid advertised temperature limits",
+                )
+                return
+            if min_temp is not None and effective_temp < min_temp:
+                self._record_control_issue(
+                    entity_id,
+                    f"target {effective_temp:g}°C is below minimum {min_temp:g}°C",
+                )
+                return
+            if max_temp is not None and effective_temp > max_temp:
+                self._record_control_issue(
+                    entity_id,
+                    f"target {effective_temp:g}°C is above maximum {max_temp:g}°C",
+                )
+                return
+
+        self._control_issues.pop(entity_id, None)
+
         state_changed = previous_mode != effective_hvac_mode
         temp_changed = (
             effective_temp is not None
@@ -250,6 +320,18 @@ class ClimateController:
                         {"entity_id": entity_id, "fan_mode": target_fan},
                         f"Setting {entity_id} fan mode to {target_fan}",
                     )
+                elif fan_modes:
+                    fan_succeeded = False
+                    self._record_control_issue(
+                        entity_id,
+                        f"does not support fan mode '{target_fan}'",
+                    )
+                else:
+                    fan_succeeded = False
+                    self._record_control_issue(
+                        entity_id,
+                        "does not advertise fan mode support",
+                    )
 
             # --- Final settle after HVAC mode change ---
             if state_changed and hvac_mode_succeeded:
@@ -276,6 +358,13 @@ class ClimateController:
                 temp_succeeded,
                 fan_succeeded,
             )
+            if hvac_mode_succeeded and temp_succeeded and fan_succeeded:
+                self._schedule_observed_state_check(
+                    entity_id,
+                    effective_hvac_mode,
+                    effective_temp,
+                    target_fan if fan_changed else None,
+                )
 
         except (ServiceNotFound, HomeAssistantError) as err:
             _LOGGER.error(
@@ -285,10 +374,146 @@ class ClimateController:
                 exc_info=True,
             )
             self._force_refresh_devices.add(entity_id)
+            self._record_control_issue(entity_id, f"service call failed: {err}")
         except Exception as err:  # Unexpected errors
             _LOGGER.exception("Unexpected error controlling %s", entity_id)
             self._force_refresh_devices.add(entity_id)
-            raise  # Re-raise unexpected errors
+            self._record_control_issue(entity_id, f"unexpected control error: {err}")
+            raise
+
+    def _record_control_issue(self, entity_id: str, issue: str) -> None:
+        """Store a user-visible control issue without issuing a bad command."""
+        _LOGGER.warning("Skipping climate command for %s: %s", entity_id, issue)
+        self._control_issues[entity_id] = issue
+        self._invalidate_observation(entity_id)
+
+    def _invalidate_observation(self, entity_id: str) -> None:
+        """Invalidate pending observed-state checks for an obsolete command."""
+        self._observation_generations[entity_id] = (
+            self._observation_generations.get(entity_id, 0) + 1
+        )
+        self._unconfirmed_devices.discard(entity_id)
+
+    def _notify_status_changed(self) -> None:
+        """Request a coordinator refresh after asynchronous verification."""
+        if self._status_changed_callback is not None:
+            callback_result = self._status_changed_callback()
+            if inspect.isawaitable(callback_result):
+                self._hass.async_create_task(callback_result)
+
+    def _schedule_observed_state_check(
+        self,
+        entity_id: str,
+        hvac_mode: str,
+        temperature: Optional[float],
+        fan_mode: Optional[str],
+        *,
+        retry_allowed: bool = True,
+    ) -> None:
+        """Schedule non-blocking feedback verification for a successful command."""
+        if not hasattr(self._hass, "async_create_task"):
+            return
+        generation = self._observation_generations.get(entity_id, 0) + 1
+        self._observation_generations[entity_id] = generation
+        self._unconfirmed_devices.add(entity_id)
+        self._hass.async_create_task(
+            self._async_verify_observed_state(
+                entity_id,
+                hvac_mode,
+                temperature,
+                fan_mode,
+                retry_allowed=retry_allowed,
+                generation=generation,
+            )
+        )
+
+    async def _async_verify_observed_state(
+        self,
+        entity_id: str,
+        hvac_mode: str,
+        temperature: Optional[float],
+        fan_mode: Optional[str],
+        *,
+        retry_allowed: bool,
+        generation: int,
+    ) -> None:
+        """Check asynchronously that a device reflected its requested state once."""
+        await asyncio.sleep(10)
+        if self._observation_generations.get(entity_id) != generation:
+            return
+        state = self._hass.states.get(entity_id)
+        observed_temperature = state.attributes.get("temperature") if state else None
+        observed_fan_mode = state.attributes.get("fan_mode") if state else None
+        try:
+            temperature_confirmed = (
+                temperature is None
+                or observed_temperature is not None
+                and math.isfinite(float(observed_temperature))
+                and abs(float(observed_temperature) - temperature) <= TEMPERATURE_EPSILON
+            )
+        except (TypeError, ValueError):
+            temperature_confirmed = False
+        confirmed = (
+            state is not None
+            and state.state == hvac_mode
+            and temperature_confirmed
+            and (fan_mode is None or observed_fan_mode == fan_mode)
+        )
+        if confirmed:
+            self._unconfirmed_devices.discard(entity_id)
+            self._control_issues.pop(entity_id, None)
+            self._notify_status_changed()
+            return
+
+        self._unconfirmed_devices.discard(entity_id)
+        self._force_refresh_devices.add(entity_id)
+        if not retry_allowed:
+            self._control_issues[entity_id] = "command was not observed after retry"
+            _LOGGER.warning("Climate command for %s was not observed after retry", entity_id)
+            self._notify_status_changed()
+            return
+
+        self._control_issues[entity_id] = "command was not observed after 10 seconds; retrying once"
+        _LOGGER.warning("Climate command for %s was not observed; retrying once", entity_id)
+        try:
+            mode_succeeded = await self._send_climate_command(
+                entity_id,
+                "set_hvac_mode",
+                {"entity_id": entity_id, "hvac_mode": hvac_mode},
+                f"Retrying {entity_id} HVAC mode to {hvac_mode}",
+            )
+            temp_succeeded = True
+            if temperature is not None:
+                temp_succeeded = await self._send_climate_command(
+                    entity_id,
+                    "set_temperature",
+                    {"entity_id": entity_id, "temperature": temperature},
+                    f"Retrying {entity_id} temperature to {temperature:.2f}°C",
+                )
+            fan_succeeded = True
+            if fan_mode is not None:
+                fan_succeeded = await self._send_climate_command(
+                    entity_id,
+                    "set_fan_mode",
+                    {"entity_id": entity_id, "fan_mode": fan_mode},
+                    f"Retrying {entity_id} fan mode to {fan_mode}",
+                )
+        except (ServiceNotFound, HomeAssistantError) as err:
+            _LOGGER.warning("Climate retry for %s failed: %s", entity_id, err)
+            self._control_issues[entity_id] = f"retry service call failed: {err}"
+            self._notify_status_changed()
+            return
+        if mode_succeeded and temp_succeeded and fan_succeeded:
+            self._schedule_observed_state_check(
+                entity_id,
+                hvac_mode,
+                temperature,
+                fan_mode,
+                retry_allowed=False,
+            )
+        else:
+            self._control_issues[entity_id] = "retry service call failed"
+        self._notify_status_changed()
 
     def _update_device_history(
         self,

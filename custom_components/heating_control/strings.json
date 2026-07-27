@@ -3,10 +3,10 @@
     "step": {
       "user": {
         "title": "Heating Control Setup - Global Settings",
-        "description": "Configure global heating control settings",
+        "description": "Configure global climate control settings",
         "data": {
           "device_trackers": "Device Trackers to Observe (optional)",
-          "automatic_heating_enabled": "Enable Automatic Heating",
+          "automatic_heating_enabled": "Enable Automatic Climate Control",
           "outdoor_temp_sensor": "Outdoor Temperature Sensor (optional)",
           "outdoor_temp_very_cold_threshold": "Very Cold Threshold (°C)",
           "outdoor_temp_threshold": "Heating Threshold (°C)",
@@ -64,10 +64,10 @@
     "step": {
       "init": {
         "title": "Heating Control Options - Global Settings",
-        "description": "Update global heating control settings",
+        "description": "Update global climate control settings",
         "data": {
           "device_trackers": "Device Trackers to Observe (optional)",
-          "automatic_heating_enabled": "Enable Automatic Heating",
+          "automatic_heating_enabled": "Enable Automatic Climate Control",
           "outdoor_temp_sensor": "Outdoor Temperature Sensor (optional)",
           "outdoor_temp_very_cold_threshold": "Very Cold Threshold (°C)",
           "outdoor_temp_threshold": "Heating Threshold (°C)",

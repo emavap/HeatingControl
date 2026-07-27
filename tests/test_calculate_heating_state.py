@@ -1285,8 +1285,8 @@ def test_schmitt_trigger_hysteresis_warm_to_mild(monkeypatch, dummy_hass):
     assert result3.schedule_decisions["Warm Sched"].temp_condition_met is False
 
 
-def test_sensor_unavailable_defaults_to_mild(monkeypatch, dummy_hass):
-    """When outdoor sensor is unavailable, default to 'mild' state."""
+def test_sensor_unavailable_cold_start_reports_unavailable(monkeypatch, dummy_hass):
+    """A cold-start sensor failure cannot activate conditional schedules."""
     freeze_time(monkeypatch, 8, 0)
     # Set sensor to unavailable state
     dummy_hass.states.set("sensor.outdoor_temp", DummyState("unavailable", {}))
@@ -1307,13 +1307,37 @@ def test_sensor_unavailable_defaults_to_mild(monkeypatch, dummy_hass):
     result = coordinator._calculate_heating_state()
 
     assert result.diagnostics.outdoor_temp is None
-    assert result.diagnostics.outdoor_temp_state == "mild"
-    # Cold schedule should be inactive (mild default)
+    assert result.diagnostics.outdoor_temp_state == "unavailable"
     assert result.schedule_decisions["Heat"].temp_condition_met is False
-    # Mild schedule should be active (mild default)
-    assert result.schedule_decisions["Idle"].temp_condition_met is True
-    # Warm schedule should be inactive
+    assert result.schedule_decisions["Idle"].temp_condition_met is False
     assert result.schedule_decisions["Cool"].temp_condition_met is False
+
+
+def test_sensor_unavailable_retains_last_valid_band(monkeypatch, dummy_hass):
+    """A transient sensor failure must not change active temperature schedules."""
+    freeze_time(monkeypatch, 8, 0)
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("10.0", {}))
+    schedule = base_schedule("Heat", "07:00", "10:00", only_when_home=False,
+                             devices=["climate.bedroom"])
+    schedule[CONF_SCHEDULE_TEMP_CONDITION] = TEMP_CONDITION_COLD
+    coordinator = make_coordinator(dummy_hass, _outdoor_config([schedule]))
+
+    initial = coordinator._calculate_heating_state()
+    assert initial.diagnostics.outdoor_temp_state == "cold"
+    coordinator._update_previous_states(initial)
+
+    dummy_hass.states.set("sensor.outdoor_temp", DummyState("unavailable", {}))
+    result = coordinator._calculate_heating_state()
+    assert result.diagnostics.outdoor_temp is None
+    assert result.diagnostics.outdoor_temp_state == "unavailable"
+    assert result.schedule_decisions["Heat"].temp_condition_met is True
+
+    # The outage remains visible on subsequent polls, but the last valid band
+    # remains available for schedule evaluation.
+    coordinator._update_previous_states(result)
+    repeated_outage = coordinator._calculate_heating_state()
+    assert repeated_outage.diagnostics.outdoor_temp_state == "unavailable"
+    assert repeated_outage.schedule_decisions["Heat"].temp_condition_met is True
 
 
 def test_no_sensor_configured_defaults_to_mild(monkeypatch, dummy_hass):
@@ -1341,8 +1365,8 @@ def test_no_sensor_configured_defaults_to_mild(monkeypatch, dummy_hass):
     assert result.schedule_decisions["Heat"].is_active is False
 
 
-def test_sensor_invalid_value_defaults_to_mild(monkeypatch, dummy_hass):
-    """When outdoor sensor has non-numeric value, default to 'mild' state."""
+def test_sensor_invalid_value_cold_start_reports_unavailable(monkeypatch, dummy_hass):
+    """A non-numeric sensor value without history cannot activate heating."""
     freeze_time(monkeypatch, 8, 0)
     dummy_hass.states.set("sensor.outdoor_temp", DummyState("not_a_number", {}))
 
@@ -1354,7 +1378,7 @@ def test_sensor_invalid_value_defaults_to_mild(monkeypatch, dummy_hass):
     result = coordinator._calculate_heating_state()
 
     assert result.diagnostics.outdoor_temp is None
-    assert result.diagnostics.outdoor_temp_state == "mild"
+    assert result.diagnostics.outdoor_temp_state == "unavailable"
     assert result.schedule_decisions["Heat"].temp_condition_met is False
 
 

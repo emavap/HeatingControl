@@ -131,16 +131,18 @@ class DiagnosticsSnapshot:
         tracker_states: Map of device tracker entity ID to home status.
         trackers_home: Count of trackers currently showing "home".
         trackers_total: Total number of configured trackers.
-        auto_heating_enabled: Whether automatic heating is globally enabled.
+        auto_heating_enabled: Whether automatic climate control is globally enabled.
         schedule_count: Total number of configured schedules.
         active_schedules: Number of currently active schedules.
         active_devices: Number of devices with active control.
         last_update_duration: Duration of last update cycle in seconds.
         timed_out_devices: Tuple of entity IDs that timed out during control.
+        control_issues: Validation or observed-state issues per device.
+        unconfirmed_devices: Devices whose last command was not observed yet.
         watchdog_status: Health status ("healthy", "degraded", "stuck").
         outdoor_temp: Current outdoor temperature if sensor is configured, None otherwise.
         outdoor_temp_state: Current outdoor temperature state
-            ("very_cold", "cold", "mild", or "warm").
+            ("very_cold", "cold", "mild", "warm", or "unavailable").
     """
 
     now_time: str
@@ -153,6 +155,8 @@ class DiagnosticsSnapshot:
     active_devices: int
     last_update_duration: Optional[float] = None
     timed_out_devices: Tuple[str, ...] = tuple()
+    control_issues: Tuple[str, ...] = tuple()
+    unconfirmed_devices: Tuple[str, ...] = tuple()
     watchdog_status: str = "healthy"
     outdoor_temp: Optional[float] = None
     outdoor_temp_state: str = "mild"
@@ -170,6 +174,8 @@ class DiagnosticsSnapshot:
             "active_devices": self.active_devices,
             "last_update_duration": self.last_update_duration,
             "timed_out_devices": list(self.timed_out_devices),
+            "control_issues": list(self.control_issues),
+            "unconfirmed_devices": list(self.unconfirmed_devices),
             "watchdog_status": self.watchdog_status,
             "outdoor_temp": self.outdoor_temp,
             "outdoor_temp_state": self.outdoor_temp_state,

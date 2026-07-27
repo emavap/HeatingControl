@@ -31,6 +31,7 @@ def snapshot(
     *,
     anyone_home: bool,
     schedule_states: dict[str, bool],
+    outdoor_temp_state: str = "mild",
 ) -> HeatingStateSnapshot:
     schedule_decisions = {
         schedule_id: ScheduleDecision(
@@ -68,6 +69,7 @@ def snapshot(
         schedule_count=len(schedule_states),
         active_schedules=sum(schedule_states.values()),
         active_devices=0,
+        outdoor_temp_state=outdoor_temp_state,
     )
 
     return HeatingStateSnapshot(
@@ -157,6 +159,63 @@ def test_no_changes_returns_false():
     )
     # No changes returns (False, False) - don't apply, don't reset
     assert result == (False, False)
+
+
+def test_outdoor_sensor_outage_does_not_reapply_retained_band():
+    """An outage reports unavailable without reapplying unchanged schedules."""
+    coordinator = make_coordinator()
+    coordinator._previous_schedule_states = {"morning": (True, "heat", 20.0, "auto")}
+    coordinator._previous_presence_state = True
+    coordinator._previous_outdoor_temp_state = "cold"
+    coordinator._previous_outdoor_temp_status = "cold"
+
+    result = coordinator._detect_state_transitions(
+        snapshot(
+            anyone_home=True,
+            schedule_states={"morning": True},
+            outdoor_temp_state="unavailable",
+        )
+    )
+
+    assert result == (False, False)
+
+
+def test_outdoor_sensor_recovery_to_retained_band_does_not_reapply():
+    """Recovery to the retained band must preserve manual HVAC adjustments."""
+    coordinator = make_coordinator()
+    coordinator._previous_schedule_states = {"morning": (True, "heat", 20.0, "auto")}
+    coordinator._previous_presence_state = True
+    coordinator._previous_outdoor_temp_state = "cold"
+    coordinator._previous_outdoor_temp_status = "unavailable"
+
+    result = coordinator._detect_state_transitions(
+        snapshot(
+            anyone_home=True,
+            schedule_states={"morning": True},
+            outdoor_temp_state="cold",
+        )
+    )
+
+    assert result == (False, False)
+
+
+def test_outdoor_sensor_recovery_to_new_band_reapplies_control():
+    """Recovery to a different band must apply the changed schedule policy."""
+    coordinator = make_coordinator()
+    coordinator._previous_schedule_states = {"morning": (True, "heat", 20.0, "auto")}
+    coordinator._previous_presence_state = True
+    coordinator._previous_outdoor_temp_state = "cold"
+    coordinator._previous_outdoor_temp_status = "unavailable"
+
+    result = coordinator._detect_state_transitions(
+        snapshot(
+            anyone_home=True,
+            schedule_states={"morning": True},
+            outdoor_temp_state="mild",
+        )
+    )
+
+    assert result == (True, True)
 
 
 def test_temperature_change_detected():

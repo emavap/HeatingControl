@@ -562,7 +562,19 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Manage the options - global settings."""
         errors: dict[str, str] = {}
-        current_config = self.config_entry.options or self.config_entry.data
+        # Home Assistant attaches ``config_entry`` once the options flow is
+        # running.  Keep recovery/edge-case paths safe before that happens.
+        config_entry = getattr(self, "_config_entry", None)
+        if config_entry is None:
+            try:
+                config_entry = self.config_entry
+            except ValueError:
+                config_entry = None
+        current_config = (
+            config_entry.options or config_entry.data
+            if config_entry is not None
+            else {}
+        )
 
         if user_input is not None:
             threshold_error = _validate_outdoor_temp_thresholds(user_input)
@@ -735,7 +747,19 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Manage schedules."""
-        current_config = self.config_entry.options or self.config_entry.data
+        # This step is also used by recovery and validation branches.  The
+        # entry can be unavailable while such a flow is being constructed.
+        config_entry = getattr(self, "_config_entry", None)
+        if config_entry is None:
+            try:
+                config_entry = self.config_entry
+            except ValueError:
+                config_entry = None
+        current_config = (
+            config_entry.options or config_entry.data
+            if config_entry is not None
+            else {}
+        )
 
         if not self._pending_schedules:
             self._pending_schedules = list(current_config.get(CONF_SCHEDULES, []))
@@ -1071,7 +1095,7 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
                     CONF_SCHEDULE_TEMP_CONDITION,
                     default=current_schedule.get(
                         CONF_SCHEDULE_TEMP_CONDITION,
-                        TEMP_CONDITION_COLD,
+                        TEMP_CONDITION_ALWAYS,
                     )
                 ): selector.SelectSelector(
                     selector.SelectSelectorConfig(

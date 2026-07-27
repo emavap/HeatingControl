@@ -117,6 +117,7 @@ class DecisionDiagnosticsSensor(HeatingControlSensor):
 
 
 _BAND_LABELS = {
+    "unavailable": "Unavailable",
     "very_cold": "Very Cold",
     "cold": "Cold",
     "mild": "Mild",
@@ -124,6 +125,7 @@ _BAND_LABELS = {
 }
 
 _BAND_ICONS = {
+    "unavailable": "mdi:thermometer-alert",
     "very_cold": "mdi:snowflake-alert",
     "cold": "mdi:snowflake",
     "mild": "mdi:thermometer",
@@ -134,7 +136,7 @@ _BAND_ICONS = {
 class OutdoorTempBandSensor(HeatingControlSensor):
     """Sensor for the current outdoor temperature band.
 
-    Reports 'Very Cold', 'Cold', 'Mild', or 'Warm' as its state, mirroring
+    Reports 'Very Cold', 'Cold', 'Mild', 'Warm', or 'Unavailable' as its state, mirroring
     the coordinator's Schmitt-trigger classification.  Because this is a proper
     HA entity, the dashboard button that references it gets live updates via
     WebSocket instead of stale layout-baked strings.

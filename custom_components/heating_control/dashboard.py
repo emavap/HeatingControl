@@ -218,7 +218,7 @@ class HeatingControlDashboardStrategy(Strategy):
         outdoor_temp = getattr(diagnostics, "outdoor_temp", None) if diagnostics else None
         outdoor_temp_state = getattr(diagnostics, "outdoor_temp_state", "mild") if diagnostics else "mild"
 
-        # Check if master heating is enabled
+        # Check if master climate automation is enabled
         auto_heating_enabled = getattr(diagnostics, "auto_heating_enabled", True) if diagnostics else True
 
         buttons: List[Dict[str, Any]] = [
@@ -226,7 +226,7 @@ class HeatingControlDashboardStrategy(Strategy):
             {
                 "type": "button",
                 "entity": MASTER_SWITCH_ENTITY_ID,
-                "name": "All Heating",
+                "name": "Automatic Climate Control",
                 "icon": "mdi:power" if auto_heating_enabled else "mdi:power-off",
                 "icon_height": "50px",
                 "show_name": True,

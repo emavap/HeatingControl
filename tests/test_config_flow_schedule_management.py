@@ -957,3 +957,15 @@ async def test_manage_schedules_with_no_schedules_in_config():
 
     # Check that description indicates no schedules
     assert "No schedules" in result["description_placeholders"]["schedules"]
+
+
+@pytest.mark.asyncio
+async def test_manage_schedules_handles_unattached_config_entry():
+    """Recovery paths must tolerate HA not having attached the entry yet."""
+    flow = HeatingControlOptionsFlow()
+
+    result = await flow.async_step_manage_schedules(user_input=None)
+
+    assert result["type"] == "form"
+    assert result["step_id"] == "manage_schedules"
+    assert "No schedules" in result["description_placeholders"]["schedules"]
