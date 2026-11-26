@@ -426,3 +426,29 @@ async def test_empty_option_lists_override_data() -> None:
 
     # Second card is status grid (no climate section when no devices)
     assert cards[1]["type"] in ("grid", "vertical-stack")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("active_devices", "expected_icon"),
+    [(0, "mdi:radiator-off"), (1, "mdi:thermostat"), (3, "mdi:thermostat")],
+)
+async def test_active_devices_indicator_uses_existing_mdi_icons(
+    active_devices: int, expected_icon: str
+) -> None:
+    """Both inactive and active indicators must use published MDI icon names."""
+    entry = DummyConfigEntry("entry-icons")
+    coordinator = DummyCoordinator(entry, _build_snapshot(active_devices=active_devices))
+    hass = _build_hass({"entry-icons": coordinator})
+    strategy = HeatingControlDashboardStrategy(hass, {"entry_id": "entry-icons"})
+
+    result = await strategy.async_generate()
+
+    cards = result["views"][0]["cards"][0]["cards"]
+    status_grid = next(card for card in cards if card["type"] == "grid")
+    indicator = next(
+        card for card in status_grid["cards"]
+        if card.get("name") == f"{active_devices} Active"
+    )
+    assert indicator["icon"] == expected_icon
+    assert "mdi:thermostat-off" not in str(result)

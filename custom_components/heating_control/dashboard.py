@@ -258,7 +258,7 @@ class HeatingControlDashboardStrategy(Strategy):
             {
                 "type": "button",
                 "name": f"{active_devices} Active",
-                "icon": "mdi:thermostat" if active_devices > 0 else "mdi:thermostat-off",
+                "icon": "mdi:thermostat" if active_devices > 0 else "mdi:radiator-off",
                 "icon_height": "50px",
                 "show_name": True,
                 "show_icon": True,
