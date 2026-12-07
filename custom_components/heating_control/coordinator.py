@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta
 import logging
 import time
@@ -13,6 +14,12 @@ __all__ = ["HeatingControlCoordinator"]
 from homeassistant.const import STATE_HOME, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+
+from .house_arbiter import arbitrate, validated_state
+from .device_economics import device_costs
+from .price_gate import apply_price_gate
+from .economic_dispatch import validate_zones, choose, safe_source, zone_decisions
+from homeassistant.helpers.storage import Store
 
 from .const import (
     CONF_AUTO_HEATING_ENABLED,
@@ -63,6 +70,7 @@ from .const import (
     WATCHDOG_STUCK_THRESHOLD,
 )
 from .controller import ClimateController
+
 from .models import DeviceDecision, DiagnosticsSnapshot, HeatingStateSnapshot, ScheduleDecision
 
 _LOGGER = logging.getLogger(__name__)
@@ -148,6 +156,16 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         self._previous_outdoor_temp_status: Optional[str] = None
         self._outdoor_temp_fault_active = False
         self._force_update = False
+        self._economic_state = None
+        self._economic_store = None
+        self._economic_pending = {}
+        self._economic_retry = {}
+        self._economic_hold = {}
+        self._economic_off_at = {}
+        self._economic_last_state = {}
+        self._economic_handover = {}
+        self._economic_started = time.time()
+        self._economic_diagnostics = {}
 
         # Counter for "soft updates" in progress (schedule/device toggles).
         # When > 0, the config entry update listener should skip full reload.
@@ -268,16 +286,26 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
 
         should_apply_control, should_reset_history = self._detect_state_transitions(snapshot)
 
+        snapshot, economic_members = await self._async_economic_selection(
+            snapshot, should_apply_control, should_reset_history
+        )
         if should_apply_control:
             _LOGGER.info("State transition detected, applying control decisions")
             if should_reset_history:
                 # Real state transitions (presence, outdoor temp, schedule changes)
                 # require resetting controller history to override manual user changes.
                 # This ensures the system takes back control when state changes.
-                self._controller.clear_history()
-            timed_out_devices = await self._controller.async_apply(
-                snapshot.device_decisions.values()
-            )
+                if economic_members:
+                    self._controller.clear_history(set(snapshot.device_decisions) - economic_members)
+                else:
+                    self._controller.clear_history()
+            if economic_members:
+                timed_out_devices = await self._controller.async_apply(
+                    (d for e, d in snapshot.device_decisions.items() if e not in economic_members),
+                    preserve_history=economic_members,
+                )
+            else:
+                timed_out_devices = await self._controller.async_apply(snapshot.device_decisions.values())
             self._timed_out_devices = set(timed_out_devices)
             self._control_issues = self._controller.control_issues
             self._unconfirmed_devices = self._controller.unconfirmed_devices
@@ -310,12 +338,304 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             self._control_issues = self._controller.control_issues
             self._unconfirmed_devices = self._controller.unconfirmed_devices
 
+        await self._async_house_feedback(snapshot)
         self._update_previous_states(snapshot)
 
         # Enrich snapshot with watchdog data
         snapshot = self._add_watchdog_diagnostics(snapshot)
 
         return snapshot
+
+    async def async_set_manual_override(self, entity_id, duration_seconds):
+        """Explicit intent only; 0 cancels, positive duration is capped at two hours.
+
+        This grants a bounded hold, never commands a device. Disabled devices and
+        frost protections remain authoritative. Call before adjusting the device.
+        """
+        if entity_id not in self.config.get(CONF_CLIMATE_DEVICES, []):
+            raise ValueError('entity_not_managed')
+        if (isinstance(duration_seconds, bool) or not isinstance(duration_seconds, int)
+                or not 0 <= duration_seconds <= 7200):
+            raise ValueError('duration_must_be_0_to_7200_seconds')
+        lock = self.__dict__.setdefault('_house_lock', asyncio.Lock())
+        async with lock:
+            if not hasattr(self, '_house_store'):
+                self._house_store = Store(self.hass, 1, 'heating_control_house_' + self.config_entry.entry_id)
+                self._house_state = validated_state(await self._house_store.async_load(), time.time())
+            state = validated_state(self._house_state, time.time())
+            manual = state.setdefault('confirmed_manual', {})
+            if duration_seconds:
+                manual[entity_id] = time.time() + duration_seconds
+            else:
+                manual.pop(entity_id, None)
+            state.setdefault('external', {}).pop(entity_id, None)
+            await self._house_store.async_save(state)
+            self._house_state = state
+            command_lock = self._controller.__dict__.setdefault('_command_lock', asyncio.Lock())
+            async with command_lock:
+                self._controller.clear_history([entity_id])
+        await self.async_request_refresh()
+
+    async def _async_house_feedback(self, snapshot):
+        lock = self.__dict__.setdefault('_house_lock', asyncio.Lock())
+        async with lock:
+            await self._async_house_feedback_locked(snapshot)
+
+    async def _async_house_feedback_locked(self, snapshot):
+        """S1/S2 gas-backed feedback; never enables economic takeover.
+
+        Opt-in only. Unknown pushes are bounded, not inferred manual intent.
+        Persist before sending so a crash cannot reset the retry budget.
+        """
+        stage = self.config.get('house_control_stage', 'disabled')
+        if stage not in ('observe', 'reconcile'):
+            return
+        if self.config.get('source_selection_mode', 'legacy_temperature') != 'legacy_temperature':
+            return  # never combine the pair actuator and house reconciliation
+        if not hasattr(self, '_house_store'):
+            self._house_store = Store(self.hass, 1, 'heating_control_house_' + self.config_entry.entry_id)
+            saved = await self._house_store.async_load()
+            self._house_state = validated_state(saved, time.time())
+        decisions = snapshot.device_decisions
+        gas = self.config.get('house_gas_entity')
+        if gas not in decisions:
+            self._economic_diagnostics['house'] = {'stage': stage, 'blocked': 'gas_entity_not_configured'}
+            return
+        observed = {e: self.hass.states.get(e) for e in decisions}
+        effective_modes, effective_targets = {}, {}
+        frost = self.config.get(CONF_DEVICE_OFF_TEMPERATURES, {})
+        for e, d in decisions.items():
+            mode, target = d.hvac_mode, d.target_temp
+            if mode is not None and not d.should_be_active:
+                if e in frost:
+                    mode, target = 'heat', frost[e]
+                else:
+                    mode, target = 'off', None
+            effective_modes[e], effective_targets[e] = mode, target
+        plan = arbitrate(
+            band=snapshot.diagnostics.outdoor_temp_state,
+            demands={e: {'active': d.should_be_active} for e, d in decisions.items()},
+            observed={e: s.state if s else None for e, s in observed.items()},
+            observed_setpoints={e: s.attributes.get('temperature') if s else None for e, s in observed.items()},
+            desired_setpoints=effective_targets, desired_modes=effective_modes,
+            coverage={}, gas_device=gas, gas_cost=None, electric={}, now=time.time(),
+            state=self._house_state, mode='legacy_temperature',
+        )
+        self._economic_diagnostics['house'] = {
+            'stage': stage, 'strategy': 'gas_backed_legacy',
+            'economic_active': False, 'reconcile': plan.reconcile,
+            'desired': {e: d.as_dict() for e, d in decisions.items()},
+            'actual': {e: s.state if s else None for e, s in observed.items()},
+        }
+        if stage == 'observe':
+            return
+        next_state = {**self._house_state, 'external': plan.external}
+        await self._house_store.async_save(next_state)
+        self._house_state = next_state
+        selected = [d for e, d in decisions.items()
+                    if d.hvac_mode is not None
+                    and plan.reconcile.get(e, {}).get('action') == 'send_desired'
+                    # No unsolicited room heating; only gas restoration or off commands.
+                    and (e == gas or not d.should_be_active)]
+        if selected and snapshot.diagnostics.auto_heating_enabled:
+            await self._controller.async_reconcile(selected, all_members=decisions)
+
+    async def _async_economic_selection(self, snapshot, comfort_transition, reset_history):
+        """Serialize selection so overlapping updates cannot double-send handover commands."""
+        lock = self.__dict__.setdefault('_economic_lock', asyncio.Lock())
+        async with lock:
+            return await self._async_economic_selection_locked(snapshot, comfort_transition, reset_history)
+
+    async def _async_economic_selection_locked(self, snapshot, comfort_transition, reset_history):
+        """Optional interlocked source selection, independent of legacy transition inputs.
+
+        Comfort demand (the zone's own schedule, outdoor band ignored), device
+        eligibility/capacity and cost are evaluated separately. Handovers are
+        non-blocking state machines advanced once per cycle; the in-memory
+        record is disposable because every cycle re-derives need from observed
+        states plus the persisted last confirmed source.
+        """
+        mode = self.config.get('source_selection_mode', 'legacy_temperature')
+        self._economic_diagnostics = {'mode': mode, 'zones': {}}
+        if mode not in ('observe', 'economic'):
+            return snapshot, set()  # No prices or storage required in disabled mode.
+        try:
+            zones = validate_zones(self.config)
+        except (ValueError, TypeError, KeyError) as err:
+            self._economic_diagnostics['reason'] = str(err)
+            self._economic_handover.clear()
+            return snapshot, set()
+        if not zones:
+            self._economic_diagnostics['reason'] = 'no_zones_configured'
+            return snapshot, set()
+        costs = device_costs(self.config, self.hass.states)
+        now = time.time()
+        if mode == 'economic' and self._economic_store is None:
+            self._economic_store = Store(self.hass, 1, 'heating_control_economic_' + self.config_entry.entry_id)
+        if mode == 'economic' and self._economic_state is None:
+            stored = await self._economic_store.async_load()
+            self._economic_state = stored if isinstance(stored, dict) else {}
+            saved_off = self._economic_state.get('_off_at')
+            if isinstance(saved_off, dict):  # minimum-off protection must survive restarts
+                for e, ts in saved_off.items():
+                    if isinstance(ts, (int, float)) and 0 <= time.time() - ts <= 86400:
+                        self._economic_off_at.setdefault(e, ts)
+        before = deepcopy(self._economic_state)
+        decisions = dict(snapshot.device_decisions)
+        handled = set()
+        band = snapshot.diagnostics.outdoor_temp_state
+        if band == 'unavailable':
+            band = self._previous_outdoor_temp_state
+        device_cfg = self.config.get('device_economics', {})
+        for key, zone in zones.items():
+            members = zone['members']
+            info = {'mode': mode, 'estimated': True}
+            self._economic_diagnostics['zones'][key] = info
+            states = [self.hass.states.get(e) for e in members]
+            if any(st is None or st.state in ('unknown', 'unavailable') or 'off' not in st.attributes.get('hvac_modes', []) for st in states):
+                info['reason'] = 'unavailable_or_no_true_off'
+                self._economic_handover.pop(key, None)
+                continue
+            gas = next(e for e in members if device_cfg[e]['heat_source'] == 'gas')
+            for e, st in zip(members, states):
+                if self._economic_last_state.get(e) == 'heat' and st.state != 'heat':
+                    self._economic_off_at[e] = now
+                self._economic_last_state[e] = st.state
+            observed = [e for e, st in zip(members, states) if st.state == 'heat']
+            record = (self._economic_state or {}).get(key, {})
+            current = record.get('source') if isinstance(record, dict) else None
+            stamp = record.get('confirmed_at') if isinstance(record, dict) else None
+            if len(observed) == 1 and observed[0] != current:
+                current, stamp = observed[0], now  # observation wins over a stale record
+            elif current not in members or not isinstance(stamp, (int, float)) or not 0 <= now - stamp <= 31536000:
+                current, stamp = None, now
+            if mode == 'economic' and current is not None:
+                self._economic_state[key] = {'source': current, 'confirmed_at': stamp}
+            schedule = next(s for s in self.config.get('schedules', []) if s.get('id') == zone['comfort_schedule_id'])
+            demand_config = dict(self.config)
+            demand_config['schedules'] = [dict(schedule, temp_condition='always', device_entities=members)]
+            _, builders, scheduled = self._evaluate_schedules(
+                demand_config, snapshot.diagnostics.now_time, snapshot.anyone_home,
+                snapshot.diagnostics.auto_heating_enabled, band)
+            comfort = self._finalize_device_decisions(demand_config, builders, scheduled, snapshot.diagnostics.now_time)[members[0]]
+            if comfort.hvac_mode not in ('heat', 'off'):
+                info['reason'] = 'heating_only'
+                continue
+            if mode == 'economic':
+                handled.update(members)  # only once the zone passed its gates; else legacy keeps control
+            winner, reason, pending = choose(zone, costs, band, current, stamp, now, self._economic_pending.get(key), gas=gas)
+            self._economic_pending[key] = pending
+            info.update(reason=reason, would_choose=winner, current_source=current,
+                        costs={e: costs.get(e) for e in members})
+            if mode == 'observe':
+                continue  # Strict decision and service-call invariance.
+            retry_until = self._economic_retry.get(key, 0)
+            ho = self._economic_handover.get(key)
+            if not snapshot.diagnostics.auto_heating_enabled:
+                off = zone_decisions(replace(comfort, should_be_active=False, hvac_mode='off'), members, None)
+                if ho is None and (reset_history or any(st.state != 'off' for st in states)) and now >= retry_until:
+                    self._controller.clear_history(members)
+                    ho = self._economic_handover[key] = {'kind': 'off', 'decisions': list(off.values()), 'phase': None,
+                                                         'deadline': 0, 'target': None, 'previous': current, 'switching': False}
+                    self._economic_hold.pop(key, None)
+                info['reason'] = 'master_off'
+                if ho is not None:
+                    await self._async_advance_handover(key, ho, comfort, members, current, stamp, now, info)
+                decisions.update(off)
+                continue
+            # Manual override: explicit hold with expiry; also cleared by a comfort transition.
+            hold_until = self._economic_hold.get(key)
+            if hold_until is not None and (reset_history or now >= hold_until):
+                self._economic_hold.pop(key, None)
+                hold_until = None
+                self._controller.clear_history(members)  # stale expectations must not re-trigger the hold
+            if hold_until is not None and len(observed) == 2:
+                # Both sources on by hand: never keep both heating; end the hold and re-run selection.
+                self._economic_hold.pop(key, None)
+                hold_until = None
+                self._controller.clear_history(members)
+            if ho is None and hold_until is None and not reset_history and self._controller.manually_changed(members):
+                hold_until = self._economic_hold[key] = now + zone.get('manual_override_seconds', 7200)
+            if hold_until is not None:
+                info.update(reason='hold_manual', manual_hold_until=hold_until)
+                self._economic_handover.pop(key, None)
+                continue
+            startup_guard = now - self._economic_started < zone.get('min_dwell_seconds', 1800)
+            fallback = safe_source(zone, band, current, gas)
+            active = comfort.should_be_active
+            if startup_guard or winner is None:
+                target = fallback if active else current
+                info['reason'] = 'restart_guard' if startup_guard else reason
+            else:
+                target = winner
+            if not active:
+                target = current
+            desired = zone_decisions(comfort, members, target if active else None)
+            want = {target} if active and target else set()
+            mismatch = set(observed) != want
+            switching = active and target != current
+            if ho is not None and ho.get('target') != target and ho['kind'] == 'switch':
+                self._economic_handover.pop(key, None)  # target changed mid-flight: restart from observation
+                ho = None
+            wait_off = (active and target and
+                        now - self._economic_off_at.get(target, -1e18) < zone.get('min_off_seconds', 300)
+                        and states[members.index(target)].state != 'heat')
+            if ho is None and wait_off and (comfort_transition or switching or mismatch):
+                info['reason'] = 'min_off_wait'  # manufacturer protection: never restart a unit too soon
+            elif ho is None and (comfort_transition or switching or mismatch) and now >= retry_until:
+                for d in desired.values():
+                    if not d.should_be_active and self.hass.states.get(d.entity_id).state == 'heat':
+                        self._economic_off_at[d.entity_id] = now  # off command time
+                self._controller.clear_history(members)
+                ho = self._economic_handover[key] = {'kind': 'switch', 'decisions': list(desired.values()), 'phase': None,
+                                                     'deadline': 0, 'target': target, 'previous': current, 'switching': switching}
+            elif ho is None and (comfort_transition or switching or mismatch):
+                info['reason'] = 'interlock_backoff'
+            if ho is not None:
+                await self._async_advance_handover(key, ho, comfort, members, current, stamp, now, info)
+            decisions.update(desired)
+        if mode == 'economic':
+            self._economic_state['_off_at'] = {e: t for e, t in self._economic_off_at.items() if now - t <= 86400}
+        if mode == 'economic' and self._economic_state != before:
+            try:
+                await self._economic_store.async_save(self._economic_state)
+            except Exception as err:  # persistence must never abort control
+                _LOGGER.warning("Could not persist economic source state: %s", err)
+        return replace(snapshot, device_decisions=decisions,
+                       diagnostics=replace(snapshot.diagnostics, active_devices=sum(d.should_be_active for d in decisions.values()))), handled
+
+    async def _async_advance_handover(self, key, ho, comfort, members, current, stamp, now, info):
+        """Advance one handover a single non-blocking step and record the outcome."""
+        phase = await self._controller.async_interlock_step(ho, now)
+        info['handover'] = {'kind': ho['kind'], 'phase': phase, 'target': ho.get('target')}
+        if phase in ('off', 'on'):
+            info['reason'] = 'handover_pending'
+            return
+        self._economic_handover.pop(key, None)
+        if phase == 'failed' and ho['kind'] != 'switch':
+            self._controller.clear_history(members)
+        if phase == 'done':
+            self._economic_retry.pop(key, None)
+            self._economic_pending.pop(key, None)
+            if ho['kind'] == 'switch' and comfort.should_be_active and ho['target']:
+                self._economic_state[key] = {'source': ho['target'],
+                                             'confirmed_at': now if ho['switching'] else stamp}
+            info['reason'] = info.get('reason') if ho['kind'] == 'off' else 'handover_confirmed'
+            return
+        info['reason'] = 'interlock_unconfirmed'
+        self._economic_retry[key] = now + 300
+        self._controller.clear_history(members)  # unconfirmed commands must not read as manual changes
+        previous = ho.get('previous')
+        if ho['kind'] == 'switch' and ho['switching'] and previous in members and comfort.should_be_active:
+            self._controller.clear_history(members)  # hand heat back to the previous source
+            restore = self._economic_handover[key] = {
+                'kind': 'restore', 'phase': None, 'deadline': 0, 'target': previous, 'previous': previous,
+                'switching': False, 'decisions': list(zone_decisions(comfort, members, previous).values())}
+            phase = await self._controller.async_interlock_step(restore, now)
+            if phase in ('done', 'failed'):
+                self._economic_handover.pop(key, None)
+                if phase == 'failed':
+                    self._controller.clear_history(members)
 
     def _detect_state_transitions(
         self, snapshot: HeatingStateSnapshot
@@ -515,6 +835,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             watchdog_status=watchdog_status,
             outdoor_temp=snapshot.diagnostics.outdoor_temp,
             outdoor_temp_state=snapshot.diagnostics.outdoor_temp_state,
+            thermal_costs=device_costs(self.config, self.hass.states),
+            source_selection=self._economic_diagnostics,
         )
 
         # Return new snapshot with enriched diagnostics
@@ -723,6 +1045,10 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             device_builders,
             devices_with_schedules,
             now_hm,
+        )
+
+        device_decisions = apply_price_gate(
+            config, self.hass.states, device_decisions, outdoor_temp
         )
 
         diagnostics = DiagnosticsSnapshot(

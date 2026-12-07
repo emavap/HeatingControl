@@ -7,6 +7,8 @@ from typing import Any, Optional
 
 __all__ = ["async_setup_entry", "async_unload_entry"]
 
+from .device_economics import migrate_config
+
 import voluptuous as vol
 
 from homeassistant.components import frontend, websocket_api
@@ -59,7 +61,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Config entry version for migrations
 CONFIG_VERSION = 2
-CONFIG_MINOR_VERSION = 3
+CONFIG_MINOR_VERSION = 4
 
 PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.SWITCH]
 
@@ -69,6 +71,7 @@ WS_REGISTERED_KEY = f"{DOMAIN}_ws_registered"
 
 FRONTEND_STATIC_PATH = f"/{DOMAIN}-frontend"
 FRONTEND_STRATEGY_SCRIPT = "dashboard-strategy.js"
+FRONTEND_OUTLOOK_SCRIPT = "outlook-card.js"
 
 SET_SCHEDULE_SCHEMA = vol.Schema(
     {
@@ -109,21 +112,19 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.config_entries.async_update_entry(entry, minor_version=2)
         _LOGGER.info("Migration to version 2.2 complete")
 
-    # Version 2.2 -> 2.3: persist new outdoor temperature thresholds.
-    # Existing schedules are preserved as-is; this only adds the new config keys
-    # required for full four-band configuration (very_cold/cold/mild/warm).
-    if entry.version == 2 and entry.minor_version < 3:
-        config_source = entry.options if entry.options else entry.data
-        migrated_config = _migrate_outdoor_temperature_config(config_source)
-
-        update_kwargs: dict[str, Any] = {"minor_version": CONFIG_MINOR_VERSION}
-        if entry.options:
-            update_kwargs["options"] = migrated_config
-        else:
-            update_kwargs["data"] = migrated_config
-
-        hass.config_entries.async_update_entry(entry, **update_kwargs)
-        _LOGGER.info("Migration to version 2.3 complete")
+    # Stage all additive migrations before a single persistence operation.
+    if entry.version == 2 and entry.minor_version < 4:
+        data = dict(entry.data)
+        options = dict(entry.options)
+        if entry.minor_version < 3:
+            if options:
+                options = _migrate_outdoor_temperature_config(options)
+            else:
+                data = _migrate_outdoor_temperature_config(data)
+        updates = {"minor_version": CONFIG_MINOR_VERSION, "data": migrate_config(data)}
+        if options:
+            updates["options"] = migrate_config(options)
+        hass.config_entries.async_update_entry(entry, **updates)
 
     return True
 
@@ -243,6 +244,9 @@ def _migrate_outdoor_temperature_config(config: dict[str, Any]) -> dict[str, Any
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Heating Control from a config entry."""
+    previous = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if previous is not None:
+        await previous._controller.async_shutdown()
     coordinator = HeatingControlCoordinator(hass, entry)
 
     await coordinator.async_config_entry_first_refresh()
@@ -263,7 +267,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await _async_register_services(hass)
     if SUPPORTS_DASHBOARD_STRATEGY:
         await _async_register_ws_api(hass)
-        await _async_setup_frontend(hass)
+    # The outlook card is a plain custom element, needed by storage-mode dashboards too.
+    await _async_setup_frontend(hass)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
@@ -281,11 +286,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         entry_store = hass.data.get(DOMAIN)
         if entry_store is not None:
+            coordinator = entry_store.get(entry.entry_id)
+            if coordinator is not None:
+                await coordinator._controller.async_shutdown()
             entry_store.pop(entry.entry_id, None)
             if not entry_store:
                 await _async_unregister_services(hass)
-                if SUPPORTS_DASHBOARD_STRATEGY:
-                    _teardown_frontend(hass)
+                _teardown_frontend(hass)
                 hass.data.pop(DOMAIN, None)
 
         # Remove auto-created dashboard on integration removal
@@ -383,10 +390,7 @@ async def _async_setup_dashboard(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 
 async def _async_setup_frontend(hass: HomeAssistant) -> None:
-    """Expose frontend resources for the dashboard strategy."""
-    if not SUPPORTS_DASHBOARD_STRATEGY:
-        return
-
+    """Expose frontend resources (dashboard strategy and the outlook card)."""
     if hass.data.get(FRONTEND_REGISTERED_KEY):
         return
 
@@ -414,8 +418,12 @@ async def _async_setup_frontend(hass: HomeAssistant) -> None:
                 )
             ]
         )
+        if SUPPORTS_DASHBOARD_STRATEGY:
+            frontend.add_extra_js_url(
+                hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_STRATEGY_SCRIPT}?v=20261207-graph6"
+            )
         frontend.add_extra_js_url(
-            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_STRATEGY_SCRIPT}"
+            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=20261207-graph6"
         )
     except Exception:  # pylint: disable=broad-except
         hass.data.pop(FRONTEND_REGISTERED_KEY, None)
@@ -426,14 +434,15 @@ async def _async_setup_frontend(hass: HomeAssistant) -> None:
 
 def _teardown_frontend(hass: HomeAssistant) -> None:
     """Remove registered frontend resources when no entries remain."""
-    if not SUPPORTS_DASHBOARD_STRATEGY:
-        return
-
     if not hass.data.pop(FRONTEND_REGISTERED_KEY, None):
         return
 
+    if SUPPORTS_DASHBOARD_STRATEGY:
+        frontend.remove_extra_js_url(
+            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_STRATEGY_SCRIPT}?v=20261207-graph6"
+        )
     frontend.remove_extra_js_url(
-        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_STRATEGY_SCRIPT}"
+        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=20261207-graph6"
     )
 
 
@@ -726,6 +735,18 @@ async def _async_register_services(hass: HomeAssistant) -> None:
     if hass.data.get(SERVICES_REGISTERED_KEY):
         return
 
+    async def async_handle_manual_override(call: ServiceCall) -> None:
+        coordinator = _resolve_coordinator_for_service(hass, call.data.get(ATTR_ENTRY_ID))
+        try:
+            await coordinator.async_set_manual_override(call.data['entity_id'], call.data['duration_seconds'])
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    hass.services.async_register(DOMAIN, 'set_manual_override', async_handle_manual_override,
+        schema=vol.Schema({vol.Optional(ATTR_ENTRY_ID): cv.string,
+                           vol.Required('entity_id'): cv.entity_id,
+                           vol.Required('duration_seconds'): vol.All(vol.Coerce(int), vol.Range(min=0, max=7200))}))
+
     async def async_handle_set_schedule_enabled(call: ServiceCall) -> None:
         """Enable or disable a Heating Control schedule."""
         entry_id: Optional[str] = call.data.get(ATTR_ENTRY_ID)
@@ -764,6 +785,8 @@ async def _async_unregister_services(hass: HomeAssistant) -> None:
     if hass.services.has_service(DOMAIN, SERVICE_SET_SCHEDULE_ENABLED):
         hass.services.async_remove(DOMAIN, SERVICE_SET_SCHEDULE_ENABLED)
 
+    if hass.services.has_service(DOMAIN, 'set_manual_override'):
+        hass.services.async_remove(DOMAIN, 'set_manual_override')
     hass.data.pop(SERVICES_REGISTERED_KEY, None)
 
 

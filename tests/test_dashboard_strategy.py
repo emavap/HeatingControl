@@ -192,7 +192,7 @@ async def test_climate_grid_uses_multiple_columns_when_multiple_devices() -> Non
     assert climate_section is not None
     # Second card in the section should be the grid
     thermostat_grid = climate_section["cards"][1]
-    assert thermostat_grid["type"] == "grid"
+    assert thermostat_grid["type"] == "custom:heating-control-responsive-grid"
     assert thermostat_grid["columns"] > 1  # Multiple devices = multiple columns
 
 
@@ -425,7 +425,7 @@ async def test_empty_option_lists_override_data() -> None:
     assert "Smart Heating" in cards[0]["content"]
 
     # Second card is status grid (no climate section when no devices)
-    assert cards[1]["type"] in ("grid", "vertical-stack")
+    assert cards[1]["type"] in ("custom:heating-control-responsive-grid", "vertical-stack")
 
 
 @pytest.mark.asyncio
@@ -445,7 +445,7 @@ async def test_active_devices_indicator_uses_existing_mdi_icons(
     result = await strategy.async_generate()
 
     cards = result["views"][0]["cards"][0]["cards"]
-    status_grid = next(card for card in cards if card["type"] == "grid")
+    status_grid = next(card for card in cards if card["type"] == "custom:heating-control-responsive-grid")
     indicator = next(
         card for card in status_grid["cards"]
         if card.get("name") == f"{active_devices} Active"

@@ -44,6 +44,83 @@
           "device_entities": "Devices for this Schedule (optional)",
           "temp_condition": "Temperature Condition"
         }
+      },
+      "economic_prices": {
+        "title": "Energy prices and source selection",
+        "description": "Prices are only read, never altered. Fixed declared contracts do not expire on unchanged state; unknown validity dates produce warnings. Dynamic prices require freshness. Optional validity dates must include timezone. Per-device override uses the policy configured for that same entity, else dynamic (except documented gas-price legacy contract).",
+        "data": {
+          "gas_price_entity": "Gas price (billed HHV kWh)",
+          "electricity_price_entity": "Electricity price",
+          "policy_gas": "Gas tariff policy (fixed only if explicitly declared)",
+          "policy_gas_max_age": "Gas dynamic maximum age (seconds)",
+          "policy_gas_valid_from": "Gas valid_from (optional ISO8601 with timezone; no invented dates)",
+          "policy_gas_valid_until": "Gas valid_until (optional ISO8601 with timezone; no invented dates)",
+          "policy_electricity": "Electricity tariff policy (fixed only if explicitly declared)",
+          "policy_electricity_max_age": "Electricity dynamic maximum age (seconds)",
+          "policy_electricity_valid_from": "Electricity valid_from (optional ISO8601 with timezone; no invented dates)",
+          "policy_electricity_valid_until": "Electricity valid_until (optional ISO8601 with timezone; no invented dates)",
+          "source_selection_mode": "Source selection (legacy_temperature = unchanged default, observe = diagnostics only, economic = opt-in interlocked zone dispatch)",
+          "source_selection_price_gate": "Gas-default price gate (electric only when clearly cheaper than gas)"
+        }
+      },
+      "device_economics": {
+        "title": "Heating source: {device}",
+        "description": "Describes this device's heat source for cost estimates; it never changes control by itself (switching only happens in economic mode for a declared zone). Unconfigured preserves legacy setup. COP only applies to heat pumps; efficiency only to gas/direct electric. Gas efficiency is delivered heat / billed HHV. Enter gas efficiency explicitly; direct electric defaults to 100%. Midea proxy (including Qlima) is unverified. Blank price override uses global price.",
+        "data": {
+          "heat_source": "Heat source",
+          "cop": "Heat pump COP (>0)",
+          "cop_source": "COP provenance",
+          "efficiency_percent": "Gas HHV / direct-electric efficiency (%)",
+          "price_entity": "Optional price override"
+        }
+      },
+      "gas_conversion": {
+        "title": "Gas conversion (m³ → kWh)",
+        "description": "Only used to turn an external gas price per m³ or Nm³ into EUR/kWh; no tariff, VAT or fee is calculated. Calibrated mode uses the historical house factor (451 m³ = 5180 kWh, 11.4856 kWh/m³, Belgian HHV, an estimate). Physical mode uses the gross calorific value of the gas family with the pressure, temperature and compressibility below; family and pressure alone do not define the exact composition. Nm³ prices require physical mode.",
+        "data": {
+          "mode": "Conversion mode",
+          "gas_family": "Gas family (H or L)",
+          "direct_factor": "Calibrated factor (kWh/m³)",
+          "gross_calorific_value": "Gross calorific value HHV (kWh/Nm³, empty = family default H 11.5 / L 10.0)",
+          "pressure_kind": "Supply pressure is gauge or absolute",
+          "pressure_mbar": "Supply pressure (mbar, Belgian domestic ~21 gauge – verify locally)",
+          "atmospheric_pressure_mbar": "Atmospheric pressure used for gauge pressure (mbar)",
+          "temperature_c": "Gas temperature at the meter (°C)",
+          "compressibility_ratio": "Compressibility ratio Z_ref / Z_meter",
+          "reference_pressure_mbar": "Normal-volume reference pressure (mbar absolute)",
+          "reference_temperature_c": "Normal-volume reference temperature (°C)"
+        }
+      },
+      "economic_zone": {
+        "title": "Equivalent gas / heat-pump zone",
+        "description": "Both devices must heat the same space and be exclusively controlled for it (never whole-house sharing). Leave a COP empty for outdoor bands where the heat pump cannot cover the load: gas is then used regardless of prices. {detail}",
+        "data": {
+          "name": "Zone name",
+          "gas_member": "Gas device",
+          "hp_member": "Heat-pump device",
+          "comfort_schedule_id": "Comfort schedule (decides when heat is wanted)",
+          "exclusive_zone_control": "I confirm only these two devices heat this zone",
+          "comfort_ignores_outdoor_band": "Comfort schedule ignores the outdoor-temperature band (source is chosen by cost and capacity)",
+          "cop_very_cold": "Heat-pump COP when very cold (empty = cannot cover)",
+          "cop_cold": "Heat-pump COP when cold",
+          "cop_mild": "Heat-pump COP when mild",
+          "cop_warm": "Heat-pump COP when warm",
+          "min_dwell_seconds": "Minimum seconds between source switches",
+          "confirm_savings_seconds": "Seconds a saving must persist before switching",
+          "relative_margin": "Relative saving margin (0.1 = 10 %)",
+          "absolute_margin": "Absolute saving margin (EUR/kWh)",
+          "cop_uncertainty": "COP uncertainty used conservatively (0.25 = 25 %)",
+          "manual_override_seconds": "Manual-change hold duration (seconds)",
+          "remove": "Remove this zone / do not add it",
+          "min_off_seconds": "Minimum off time before a unit may be restarted (seconds, manufacturer protection)"
+        }
+      },
+      "economic_zone_add": {
+        "title": "Zones",
+        "description": "Zones configured: {zones}. {detail}",
+        "data": {
+          "add_another": "Add / configure another zone"
+        }
       }
     },
     "error": {
@@ -52,9 +129,11 @@
       "away_temp_without_mode": "Away temperature requires an away HVAC mode to be selected",
       "empty_schedule_name": "Schedule name cannot be empty",
       "no_devices_selected": "Please select at least one device for this schedule",
-      "duplicate_schedule_name": "A schedule with this name already exists"
-      ,
-      "invalid_outdoor_temp_thresholds": "Thresholds must be ordered as very cold < heating < cooling"
+      "duplicate_schedule_name": "A schedule with this name already exists",
+      "invalid_outdoor_temp_thresholds": "Thresholds must be ordered as very cold < heating < cooling",
+      "invalid_economics": "Use a positive finite COP or an efficiency above 0 and at most 100%.",
+      "invalid_gas_conversion": "Invalid gas conversion: values must be finite, within physical bounds, and a gauge/absolute pressure must give a plausible absolute pressure.",
+      "invalid_zone": "Zone rejected: {detail}"
     },
     "abort": {
       "already_configured": "Heating Control is already configured"
@@ -131,6 +210,83 @@
           "device_entities": "Devices for this Schedule (optional)",
           "temp_condition": "Temperature Condition"
         }
+      },
+      "economic_prices": {
+        "title": "Energy prices and source selection",
+        "description": "Prices are only read, never altered. Fixed declared contracts do not expire on unchanged state; unknown validity dates produce warnings. Dynamic prices require freshness. Optional validity dates must include timezone. Per-device override uses the policy configured for that same entity, else dynamic (except documented gas-price legacy contract).",
+        "data": {
+          "gas_price_entity": "Gas price (billed HHV kWh)",
+          "electricity_price_entity": "Electricity price",
+          "policy_gas": "Gas tariff policy (fixed only if explicitly declared)",
+          "policy_gas_max_age": "Gas dynamic maximum age (seconds)",
+          "policy_gas_valid_from": "Gas valid_from (optional ISO8601 with timezone; no invented dates)",
+          "policy_gas_valid_until": "Gas valid_until (optional ISO8601 with timezone; no invented dates)",
+          "policy_electricity": "Electricity tariff policy (fixed only if explicitly declared)",
+          "policy_electricity_max_age": "Electricity dynamic maximum age (seconds)",
+          "policy_electricity_valid_from": "Electricity valid_from (optional ISO8601 with timezone; no invented dates)",
+          "policy_electricity_valid_until": "Electricity valid_until (optional ISO8601 with timezone; no invented dates)",
+          "source_selection_mode": "Source selection (legacy_temperature = unchanged default, observe = diagnostics only, economic = opt-in interlocked zone dispatch)",
+          "source_selection_price_gate": "Gas-default price gate (electric only when clearly cheaper than gas)"
+        }
+      },
+      "device_economics": {
+        "title": "Heating source: {device}",
+        "description": "Describes this device's heat source for cost estimates; it never changes control by itself (switching only happens in economic mode for a declared zone). Unconfigured preserves legacy setup. COP only applies to heat pumps; efficiency only to gas/direct electric. Gas efficiency is delivered heat / billed HHV. Enter gas efficiency explicitly; direct electric defaults to 100%. Midea proxy (including Qlima) is unverified. Blank price override uses global price.",
+        "data": {
+          "heat_source": "Heat source",
+          "cop": "Heat pump COP (>0)",
+          "cop_source": "COP provenance",
+          "efficiency_percent": "Gas HHV / direct-electric efficiency (%)",
+          "price_entity": "Optional price override"
+        }
+      },
+      "gas_conversion": {
+        "title": "Gas conversion (m³ → kWh)",
+        "description": "Only used to turn an external gas price per m³ or Nm³ into EUR/kWh; no tariff, VAT or fee is calculated. Calibrated mode uses the historical house factor (451 m³ = 5180 kWh, 11.4856 kWh/m³, Belgian HHV, an estimate). Physical mode uses the gross calorific value of the gas family with the pressure, temperature and compressibility below; family and pressure alone do not define the exact composition. Nm³ prices require physical mode.",
+        "data": {
+          "mode": "Conversion mode",
+          "gas_family": "Gas family (H or L)",
+          "direct_factor": "Calibrated factor (kWh/m³)",
+          "gross_calorific_value": "Gross calorific value HHV (kWh/Nm³, empty = family default H 11.5 / L 10.0)",
+          "pressure_kind": "Supply pressure is gauge or absolute",
+          "pressure_mbar": "Supply pressure (mbar, Belgian domestic ~21 gauge – verify locally)",
+          "atmospheric_pressure_mbar": "Atmospheric pressure used for gauge pressure (mbar)",
+          "temperature_c": "Gas temperature at the meter (°C)",
+          "compressibility_ratio": "Compressibility ratio Z_ref / Z_meter",
+          "reference_pressure_mbar": "Normal-volume reference pressure (mbar absolute)",
+          "reference_temperature_c": "Normal-volume reference temperature (°C)"
+        }
+      },
+      "economic_zone": {
+        "title": "Equivalent gas / heat-pump zone",
+        "description": "Both devices must heat the same space and be exclusively controlled for it (never whole-house sharing). Leave a COP empty for outdoor bands where the heat pump cannot cover the load: gas is then used regardless of prices. {detail}",
+        "data": {
+          "name": "Zone name",
+          "gas_member": "Gas device",
+          "hp_member": "Heat-pump device",
+          "comfort_schedule_id": "Comfort schedule (decides when heat is wanted)",
+          "exclusive_zone_control": "I confirm only these two devices heat this zone",
+          "comfort_ignores_outdoor_band": "Comfort schedule ignores the outdoor-temperature band (source is chosen by cost and capacity)",
+          "cop_very_cold": "Heat-pump COP when very cold (empty = cannot cover)",
+          "cop_cold": "Heat-pump COP when cold",
+          "cop_mild": "Heat-pump COP when mild",
+          "cop_warm": "Heat-pump COP when warm",
+          "min_dwell_seconds": "Minimum seconds between source switches",
+          "confirm_savings_seconds": "Seconds a saving must persist before switching",
+          "relative_margin": "Relative saving margin (0.1 = 10 %)",
+          "absolute_margin": "Absolute saving margin (EUR/kWh)",
+          "cop_uncertainty": "COP uncertainty used conservatively (0.25 = 25 %)",
+          "manual_override_seconds": "Manual-change hold duration (seconds)",
+          "remove": "Remove this zone / do not add it",
+          "min_off_seconds": "Minimum off time before a unit may be restarted (seconds, manufacturer protection)"
+        }
+      },
+      "economic_zone_add": {
+        "title": "Zones",
+        "description": "Zones configured: {zones}. {detail}",
+        "data": {
+          "add_another": "Add / configure another zone"
+        }
       }
     },
     "error": {
@@ -139,9 +295,11 @@
       "away_temp_without_mode": "Away temperature requires an away HVAC mode to be selected",
       "empty_schedule_name": "Schedule name cannot be empty",
       "no_devices_selected": "Please select at least one device for this schedule",
-      "duplicate_schedule_name": "A schedule with this name already exists"
-      ,
-      "invalid_outdoor_temp_thresholds": "Thresholds must be ordered as very cold < heating < cooling"
+      "duplicate_schedule_name": "A schedule with this name already exists",
+      "invalid_outdoor_temp_thresholds": "Thresholds must be ordered as very cold < heating < cooling",
+      "invalid_economics": "Use a positive finite COP or an efficiency above 0 and at most 100%.",
+      "invalid_gas_conversion": "Invalid gas conversion: values must be finite, within physical bounds, and a gauge/absolute pressure must give a plausible absolute pressure.",
+      "invalid_zone": "Zone rejected: {detail}"
     }
   }
 }

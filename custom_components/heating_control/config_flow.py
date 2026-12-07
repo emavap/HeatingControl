@@ -12,6 +12,8 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 from homeassistant.data_entry_flow import FlowResult
 
+from .economics_flow import EconomicsFlowMixin
+
 from .const import (
     AWAY_HVAC_MODE_OPTIONS,
     CONF_AUTO_HEATING_ENABLED,
@@ -241,11 +243,11 @@ def _detect_schedule_overlaps(schedules: list[dict[str, Any]]) -> list[str]:
     return warnings
 
 
-class HeatingControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+class HeatingControlConfigFlow(EconomicsFlowMixin, config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Heating Control."""
 
     VERSION = 2
-    MINOR_VERSION = 3
+    MINOR_VERSION = 4
 
     def __init__(self):
         """Initialize the config flow state containers."""
@@ -339,10 +341,18 @@ class HeatingControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             self._selected_climate_entities = user_input.get(CONF_CLIMATE_DEVICES, [])
+            self._global_settings["device_economics"] = {
+                entity: value for entity, value in self._global_settings.get("device_economics", {}).items()
+                if entity in self._selected_climate_entities
+            }
+            self._global_settings["economic_zones"] = {
+                name: zone for name, zone in (self._global_settings.get("economic_zones") or {}).items()
+                if set(zone.get("members", [])) <= set(self._selected_climate_entities)
+            }
             if not self._selected_climate_entities:
                 errors["base"] = "no_devices"
             else:
-                return await self.async_step_add_schedule()
+                return await self.async_step_economic_prices()
 
         data_schema = vol.Schema(
             {
@@ -361,6 +371,9 @@ class HeatingControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             }
         )
 
+    async def _economics_finish(self):
+        return await self.async_step_add_schedule({"add_schedule": False})
+
     async def async_step_add_schedule(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
@@ -371,6 +384,8 @@ class HeatingControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if user_input.get("add_schedule"):
                 return await self.async_step_schedule_config()
             else:
+                if self._needs_zone_step():
+                    return await self._begin_economic_zones()
                 # Done adding schedules, create the entry
                 await self.async_set_unique_id("heating_control_instance")
                 self._abort_if_unique_id_configured()
@@ -522,7 +537,7 @@ class HeatingControlConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return HeatingControlOptionsFlow()
 
 
-class HeatingControlOptionsFlow(config_entries.OptionsFlow):
+class HeatingControlOptionsFlow(EconomicsFlowMixin, config_entries.OptionsFlow):
     """Handle options flow for Heating Control."""
 
     def __init__(self) -> None:
@@ -582,6 +597,7 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
                 errors["base"] = threshold_error
             else:
                 self._global_settings = {
+                    **current_config,
                     **user_input,
                     CONF_DEVICE_TRACKERS: list(user_input.get(CONF_DEVICE_TRACKERS, [])),
                 }
@@ -664,11 +680,19 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
 
         if user_input is not None:
             self._selected_climate_entities = user_input.get(CONF_CLIMATE_DEVICES, [])
+            self._global_settings["device_economics"] = {
+                entity: value for entity, value in self._global_settings.get("device_economics", {}).items()
+                if entity in self._selected_climate_entities
+            }
+            self._global_settings["economic_zones"] = {
+                name: zone for name, zone in (self._global_settings.get("economic_zones") or {}).items()
+                if set(zone.get("members", [])) <= set(self._selected_climate_entities)
+            }
             # Load existing off temperatures
             self._device_off_temperatures = dict(
                 current_config.get(CONF_DEVICE_OFF_TEMPERATURES, {})
             )
-            return await self.async_step_configure_device_off_temps()
+            return await self.async_step_economic_prices()
 
         data_schema = vol.Schema(
             {
@@ -743,6 +767,9 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
             data_schema=data_schema,
         )
 
+    async def _economics_finish(self):
+        return await self.async_step_manage_schedules({"action": "done"})
+
     async def async_step_manage_schedules(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
@@ -774,6 +801,8 @@ class HeatingControlOptionsFlow(config_entries.OptionsFlow):
             elif action == "delete":
                 return await self.async_step_select_schedule_to_delete()
             elif action == "done":
+                if self._needs_zone_step():
+                    return await self._begin_economic_zones()
                 config_data = {
                     **self._global_settings,
                     CONF_CLIMATE_DEVICES: self._selected_climate_entities,

@@ -105,8 +105,14 @@ async def test_migration_2_1_to_2_2_renames_presence_entity():
     assert update_calls[0] == call(entry, minor_version=2)
     assert update_calls[1] == call(
         entry,
-        minor_version=3,
+        minor_version=4,
         data={
+            "source_selection_mode": "legacy_temperature",
+            "gas_conversion": {},
+            "device_economics": {},
+            "price_policies": {"sensor.gas_price": {"mode": "fixed_declared"}},
+            "gas_price_entity": "sensor.gas_price",
+            "electricity_price_entity": "sensor.electricity_planner_current_electricity_price",
             CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD: 5.0,
             CONF_OUTDOOR_TEMP_THRESHOLD: 18.0,
             CONF_OUTDOOR_TEMP_COOL_THRESHOLD: 25.0,
@@ -224,8 +230,14 @@ async def test_migration_2_1_to_2_2_no_matching_entity():
     assert update_calls[0] == call(entry, minor_version=2)
     assert update_calls[1] == call(
         entry,
-        minor_version=3,
+        minor_version=4,
         data={
+            "source_selection_mode": "legacy_temperature",
+            "gas_conversion": {},
+            "device_economics": {},
+            "price_policies": {"sensor.gas_price": {"mode": "fixed_declared"}},
+            "gas_price_entity": "sensor.gas_price",
+            "electricity_price_entity": "sensor.electricity_planner_current_electricity_price",
             CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD: 5.0,
             CONF_OUTDOOR_TEMP_THRESHOLD: 18.0,
             CONF_OUTDOOR_TEMP_COOL_THRESHOLD: 25.0,
@@ -243,9 +255,9 @@ async def test_migration_2_1_to_2_2_no_matching_entity():
 
 
 @pytest.mark.asyncio
-async def test_already_at_2_3_no_migration():
+async def test_already_at_2_4_no_migration():
     """Config entry already at 2.3 should not trigger any migration."""
-    entry = _make_config_entry(version=2, minor_version=3)
+    entry = _make_config_entry(version=2, minor_version=4)
     hass = MagicMock()
     result = await async_migrate_entry(hass, entry)
 
@@ -272,7 +284,9 @@ async def test_future_minor_version_no_migration():
 @pytest.mark.asyncio
 async def test_migration_passes_correct_entry_id():
     """Migration should look up registry entries using the config entry ID."""
-    entry = _make_config_entry(entry_id="my_custom_entry_id", version=2, minor_version=1)
+    entry = _make_config_entry(
+        entry_id="my_custom_entry_id", version=2, minor_version=1
+    )
     hass = MagicMock()
     registry = MagicMock()
     registry.entities.get_entries_for_config_entry_id.return_value = []
@@ -369,7 +383,7 @@ def test_migrate_outdoor_temperature_config_reclassifies_legacy_threshold_and_co
                     "name": "Legacy Cold",
                     CONF_SCHEDULE_TEMP_CONDITION: TEMP_CONDITION_COLD,
                 },
-            ]
+            ],
         }
     )
 
@@ -396,8 +410,23 @@ async def test_migration_2_2_to_2_3_persists_thresholds_in_options():
     assert result is True
     hass.config_entries.async_update_entry.assert_called_once_with(
         entry,
-        minor_version=3,
+        minor_version=4,
+        data={
+            CONF_OUTDOOR_TEMP_THRESHOLD: 5.0,
+            "source_selection_mode": "legacy_temperature",
+            "gas_conversion": {},
+            "device_economics": {},
+            "price_policies": {"sensor.gas_price": {"mode": "fixed_declared"}},
+            "gas_price_entity": "sensor.gas_price",
+            "electricity_price_entity": "sensor.electricity_planner_current_electricity_price",
+        },
         options={
+            "source_selection_mode": "legacy_temperature",
+            "gas_conversion": {},
+            "device_economics": {},
+            "price_policies": {"sensor.gas_price": {"mode": "fixed_declared"}},
+            "gas_price_entity": "sensor.gas_price",
+            "electricity_price_entity": "sensor.electricity_planner_current_electricity_price",
             CONF_OUTDOOR_TEMP_THRESHOLD: 18.0,
             CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD: 8.0,
             CONF_OUTDOOR_TEMP_COOL_THRESHOLD: 25.0,

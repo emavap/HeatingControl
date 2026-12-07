@@ -367,9 +367,11 @@ async def test_missing_fan_modes_is_reported_without_fan_command(
     assert not any(
         call["service"] == "set_fan_mode" for call in dummy_hass.services.calls
     )
-    assert controller.control_issues == (
-        "climate.ac: does not advertise fan mode support",
-    )
+    # capability information, not a failed command: no issue, valid HVAC/temperature commands
+    # were still sent and the device stays observable/confirmable
+    assert controller.control_issues == ()
+    services = [c["service"] for c in dummy_hass.services.calls]
+    assert "set_hvac_mode" in services or "set_temperature" in services
 
 
 @pytest.mark.asyncio
@@ -411,7 +413,7 @@ async def test_observed_state_check_retries_unconfirmed_fan_without_crashing(
     # The mode and temperature updated, but the unit ignored the fan setting.
     dummy_hass.states.set(
         "climate.ac",
-        DummyState("cool", {"temperature": 20.0, "fan_mode": "auto"}),
+        DummyState("cool", {"temperature": 20.0, "fan_mode": "auto", "fan_modes": ["auto", "high"]}),
     )
     await tasks.pop()
 
@@ -422,7 +424,7 @@ async def test_observed_state_check_retries_unconfirmed_fan_without_crashing(
     assert len(tasks) == 1
     dummy_hass.states.set(
         "climate.ac",
-        DummyState("cool", {"temperature": 20.0, "fan_mode": "high"}),
+        DummyState("cool", {"temperature": 20.0, "fan_mode": "high", "fan_modes": ["auto", "high"]}),
     )
     await tasks.pop()
     assert controller.control_issues == ()
@@ -445,7 +447,7 @@ async def test_observed_state_check_reports_failure_after_one_retry(
     ])
     dummy_hass.states.set(
         "climate.ac",
-        DummyState("cool", {"temperature": 20.0, "fan_mode": "auto"}),
+        DummyState("cool", {"temperature": 20.0, "fan_mode": "auto", "fan_modes": ["auto", "high"]}),
     )
     await tasks.pop()
     await tasks.pop()

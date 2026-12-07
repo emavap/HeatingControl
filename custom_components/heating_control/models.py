@@ -1,7 +1,7 @@
 """Data models for heating control decisions."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Mapping, Optional, Tuple
 
 __all__ = [
@@ -160,6 +160,8 @@ class DiagnosticsSnapshot:
     watchdog_status: str = "healthy"
     outdoor_temp: Optional[float] = None
     outdoor_temp_state: str = "mild"
+    thermal_costs: Mapping[str, object] = field(default_factory=dict)
+    source_selection: Mapping[str, object] = field(default_factory=dict)
 
     def as_dict(self) -> Dict[str, object]:
         """Return a dictionary representation used by diagnostics sensors."""
@@ -179,6 +181,8 @@ class DiagnosticsSnapshot:
             "watchdog_status": self.watchdog_status,
             "outdoor_temp": self.outdoor_temp,
             "outdoor_temp_state": self.outdoor_temp_state,
+            "thermal_costs": dict(self.thermal_costs),
+            "source_selection": dict(self.source_selection),
         }
 
 

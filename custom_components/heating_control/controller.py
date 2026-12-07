@@ -45,6 +45,8 @@ class ClimateController:
         self._settle_seconds = settle_seconds
         self._final_settle = final_settle
         self._device_off_temperatures = device_off_temperatures or {}
+        self._retired = False
+        self._verification_tasks = set()
         self._history: Dict[str, _DeviceCommandState] = {}
         self._timed_out_devices: set[str] = set()  # Use set to prevent duplicates
         self._force_refresh_devices: set[str] = set()  # Devices that need history ignored
@@ -63,7 +65,7 @@ class ClimateController:
         """Return devices awaiting observed-state confirmation."""
         return tuple(sorted(self._unconfirmed_devices))
 
-    def clear_history(self) -> None:
+    def clear_history(self, entity_ids=None) -> None:
         """Clear command history for all devices.
 
         This forces the controller to re-send all commands on the next apply,
@@ -72,8 +74,9 @@ class ClimateController:
         to override any manual user changes to devices.
         """
         _LOGGER.debug("Clearing controller command history for all devices")
-        self._history.clear()
-        for entity_id in self._unconfirmed_devices.copy():
+        targets = set(entity_ids) if entity_ids is not None else set(self._history) | self._unconfirmed_devices
+        for entity_id in targets:
+            self._history.pop(entity_id, None)
             self._invalidate_observation(entity_id)
 
     def update_device_off_temperatures(
@@ -86,28 +89,59 @@ class ClimateController:
         """
         self._device_off_temperatures = device_off_temperatures
 
-    async def async_apply(
+    async def async_shutdown(self):
+        """Permanently revoke dispatch authority and drain the retiring writer."""
+        self._retired = True
+        for entity in list(self._observation_generations):
+            self._invalidate_observation(entity)
+        tasks = list(self._verification_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        lock = self.__dict__.setdefault('_command_lock', asyncio.Lock())
+        async with lock:
+            self._history.clear()
+
+    async def async_apply(self, device_decisions, *, preserve_history=()):
+        """The sole serialized writer, including bounded reconciliation."""
+        lock = self.__dict__.setdefault('_command_lock', asyncio.Lock())
+        async with lock:
+            return await self._async_apply_locked(device_decisions, preserve_history=preserve_history)
+
+    async def async_reconcile(self, decisions, *, all_members=()):
+        """Refresh selected expectations through the same command owner/history."""
+        lock = self.__dict__.setdefault('_command_lock', asyncio.Lock())
+        async with lock:
+            decisions = list(decisions)
+            self.clear_history(d.entity_id for d in decisions)
+            return await self._async_apply_locked(decisions, preserve_history=all_members)
+
+    async def _async_apply_locked(
         self,
         device_decisions: Iterable[DeviceDecision],
+        *, preserve_history=(),
     ) -> list[str]:
         """Apply decisions to all devices.
 
         Returns list of device entity_ids that timed out during service calls.
         """
+        if self._retired:
+            return []
         self._timed_out_devices.clear()
 
         # Convert to list to allow multiple iterations
         decisions_list = list(device_decisions)
 
         # Collect current device IDs and clean up orphaned devices
-        current_devices = {d.entity_id for d in decisions_list}
+        current_devices = {d.entity_id for d in decisions_list} | set(preserve_history)
         self._force_refresh_devices &= current_devices  # Set intersection
         for entity_id in set(self._observation_generations) - current_devices:
             self._invalidate_observation(entity_id)
             self._control_issues.pop(entity_id, None)
 
         # Clean up history for devices no longer in configuration
-        orphaned_devices = set(self._history.keys()) - current_devices
+        orphaned_devices = set(self._history.keys()) - current_devices - set(preserve_history)
         for device_id in orphaned_devices:
             del self._history[device_id]
             _LOGGER.debug("Cleaned up history for removed device: %s", device_id)
@@ -115,6 +149,115 @@ class ClimateController:
         for decision in decisions_list:
             await self._apply_device(decision)
         return list(self._timed_out_devices)
+
+    def manually_changed(self, members):
+        """True when a member's observed state differs from the last commanded one.
+
+        Devices awaiting feedback verification are not treated as manual; devices
+        without any command history are unknown (no authority), also not manual.
+        """
+        for entity in members:
+            expected = self._history.get(entity)
+            state = self._hass.states.get(entity)
+            if entity in self._unconfirmed_devices or expected is None:
+                continue
+            if state is None or state.state != expected.hvac_mode:
+                return True
+            if expected.temperature is not None:
+                try:
+                    if abs(float(state.attributes.get("temperature")) - expected.temperature) > self._temp_tolerance(state):
+                        return True
+                except (TypeError, ValueError):
+                    return True
+        return False
+
+    @staticmethod
+    def _temp_tolerance(state):
+        """Setpoint tolerance: half the device's own target_temp_step (rounding), never below epsilon."""
+        attrs = getattr(state, "attributes", None) or {}
+        for key in ("target_temp_step", "target_temperature_step"):
+            try:
+                step = float(attrs.get(key))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(step) and step > 0:
+                return max(TEMPERATURE_EPSILON, step / 2 + 1e-9)
+        return TEMPERATURE_EPSILON
+
+    def _observed_off(self, entity_id):
+        state = self._hass.states.get(entity_id)
+        return state is not None and state.state == "off"
+
+    def _observed_decision(self, d):
+        state = self._hass.states.get(d.entity_id)
+        try:
+            return (state is not None and state.state == d.hvac_mode
+                    and (d.target_temp is None
+                         or abs(float(state.attributes.get("temperature")) - d.target_temp) <= self._temp_tolerance(state)))
+        except (TypeError, ValueError):
+            return False
+
+    async def async_interlock_step(self, handover, now, timeout=120):
+        lock = self.__dict__.setdefault('_command_lock', asyncio.Lock())
+        async with lock:
+            return await self._async_interlock_locked(handover, now, timeout)
+
+    async def _async_interlock_locked(self, handover, now, timeout=120):
+        """Advance a true-off-first handover by one non-blocking step.
+
+        `handover` is a plain dict owned by the caller: {'decisions': [...],
+        'phase': None|'off'|'on'|'done'|'failed', 'deadline': float}. It never
+        sleeps: each call sends commands at most once per phase and then only
+        compares observed states against deadlines, so the coordinator cycle is
+        not blocked and a restart simply loses the in-memory record (the caller
+        re-derives the situation from observed states). Returns the phase.
+        """
+        if self._retired:
+            return "failed"
+        phase = handover.get("phase")
+        decisions = list(handover["decisions"])
+        active = [d for d in decisions if d.should_be_active]
+        losers = [d for d in decisions if not d.should_be_active]
+        if phase in ("done", "failed"):
+            return phase
+        if phase is None:
+            if len(active) > 1:
+                handover["phase"] = "failed"
+                return "failed"
+            for d in losers:
+                state = self._hass.states.get(d.entity_id)
+                if d.entity_id in self._device_off_temperatures or state is None or "off" not in state.attributes.get("hvac_modes", []):
+                    self._record_control_issue(d.entity_id, "economic interlock requires confirmed true off")
+                    handover["phase"] = "failed"
+                    return "failed"
+            for d in losers:
+                if not self._observed_off(d.entity_id):
+                    await self._apply_device(d)
+            phase = handover["phase"] = "off"
+            handover["deadline"] = now + timeout
+        if phase == "off":
+            if all(self._observed_off(d.entity_id) for d in losers):
+                for d in active:
+                    await self._apply_device(d)
+                phase = handover["phase"] = "on"
+                handover["deadline"] = now + timeout
+            elif now > handover["deadline"]:
+                for d in losers:
+                    self._record_control_issue(d.entity_id, "economic interlock off not observed; winner blocked")
+                handover["phase"] = "failed"
+                return "failed"
+            else:
+                return "off"
+        if phase == "on":
+            if all(self._observed_decision(d) for d in active):
+                handover["phase"] = "done"
+                return "done"
+            if now > handover["deadline"]:
+                for d in active:
+                    self._record_control_issue(d.entity_id, "economic winner not observed")
+                handover["phase"] = "failed"
+                return "failed"
+        return handover["phase"]
 
     async def _send_climate_command(
         self,
@@ -134,6 +277,8 @@ class ClimateController:
         Returns:
             True if the command succeeded, False if it timed out.
         """
+        if self._retired:
+            return False
         _LOGGER.info("%s", log_message)
         try:
             await asyncio.wait_for(
@@ -142,7 +287,7 @@ class ClimateController:
                 ),
                 timeout=SERVICE_CALL_TIMEOUT,
             )
-            return True
+            return not self._retired
         except asyncio.TimeoutError:
             _LOGGER.error(
                 "Timeout on %s for %s (timeout=%ds)",
@@ -156,6 +301,10 @@ class ClimateController:
     async def _apply_device(self, decision: DeviceDecision) -> None:
         """Apply commands for a single climate device."""
         entity_id = decision.entity_id
+        if self._retired:
+            return
+        # Revoke old retry BEFORE any command/settle await, even if cancelled.
+        self._invalidate_observation(entity_id)
         hvac_mode = decision.hvac_mode
         target_temp = decision.target_temp
         target_fan = decision.target_fan
@@ -163,6 +312,7 @@ class ClimateController:
         if hvac_mode is None:
             _LOGGER.debug("No HVAC mode specified for %s; leaving device untouched", entity_id)
             self._history.pop(entity_id, None)
+            self._invalidate_observation(entity_id)
             return
 
         state = self._hass.states.get(entity_id)
@@ -327,10 +477,13 @@ class ClimateController:
                         f"does not support fan mode '{target_fan}'",
                     )
                 else:
-                    fan_succeeded = False
-                    self._record_control_issue(
+                    # No fan capability at all: the fan step is not applicable. HVAC mode and
+                    # temperature (already sent above) stay valid and the device is still
+                    # observed/confirmed; this is capability information, not a failed command.
+                    fan_succeeded = True
+                    _LOGGER.debug(
+                        "%s does not advertise fan mode support; fan step not applicable",
                         entity_id,
-                        "does not advertise fan mode support",
                     )
 
             # --- Final settle after HVAC mode change ---
@@ -411,12 +564,12 @@ class ClimateController:
         retry_allowed: bool = True,
     ) -> None:
         """Schedule non-blocking feedback verification for a successful command."""
-        if not hasattr(self._hass, "async_create_task"):
+        if self._retired or not hasattr(self._hass, "async_create_task"):
             return
         generation = self._observation_generations.get(entity_id, 0) + 1
         self._observation_generations[entity_id] = generation
         self._unconfirmed_devices.add(entity_id)
-        self._hass.async_create_task(
+        task = self._hass.async_create_task(
             self._async_verify_observed_state(
                 entity_id,
                 hvac_mode,
@@ -426,6 +579,10 @@ class ClimateController:
                 generation=generation,
             )
         )
+
+        if isinstance(task, asyncio.Task):
+            self._verification_tasks.add(task)
+            task.add_done_callback(self._verification_tasks.discard)
 
     async def _async_verify_observed_state(
         self,
@@ -439,17 +596,25 @@ class ClimateController:
     ) -> None:
         """Check asynchronously that a device reflected its requested state once."""
         await asyncio.sleep(10)
-        if self._observation_generations.get(entity_id) != generation:
+        lock = self.__dict__.setdefault('_command_lock', asyncio.Lock())
+        async with lock:
+            await self._async_verify_locked(entity_id, hvac_mode, temperature, fan_mode,
+                                            retry_allowed=retry_allowed, generation=generation)
+
+    async def _async_verify_locked(self, entity_id, hvac_mode, temperature, fan_mode, *, retry_allowed, generation):
+        if self._retired or self._observation_generations.get(entity_id) != generation:
             return
         state = self._hass.states.get(entity_id)
         observed_temperature = state.attributes.get("temperature") if state else None
         observed_fan_mode = state.attributes.get("fan_mode") if state else None
+        fan_modes = state.attributes.get("fan_modes", []) if state else []
+        fan_applicable = bool(fan_modes)
         try:
             temperature_confirmed = (
                 temperature is None
                 or observed_temperature is not None
                 and math.isfinite(float(observed_temperature))
-                and abs(float(observed_temperature) - temperature) <= TEMPERATURE_EPSILON
+                and abs(float(observed_temperature) - temperature) <= self._temp_tolerance(state)
             )
         except (TypeError, ValueError):
             temperature_confirmed = False
@@ -457,7 +622,7 @@ class ClimateController:
             state is not None
             and state.state == hvac_mode
             and temperature_confirmed
-            and (fan_mode is None or observed_fan_mode == fan_mode)
+            and (fan_mode is None or not fan_applicable or observed_fan_mode == fan_mode)
         )
         if confirmed:
             self._unconfirmed_devices.discard(entity_id)
@@ -482,6 +647,8 @@ class ClimateController:
                 {"entity_id": entity_id, "hvac_mode": hvac_mode},
                 f"Retrying {entity_id} HVAC mode to {hvac_mode}",
             )
+            if self._observation_generations.get(entity_id) != generation:
+                return
             temp_succeeded = True
             if temperature is not None:
                 temp_succeeded = await self._send_climate_command(
@@ -490,8 +657,10 @@ class ClimateController:
                     {"entity_id": entity_id, "temperature": temperature},
                     f"Retrying {entity_id} temperature to {temperature:.2f}°C",
                 )
+            if self._observation_generations.get(entity_id) != generation:
+                return
             fan_succeeded = True
-            if fan_mode is not None:
+            if fan_mode is not None and fan_applicable:
                 fan_succeeded = await self._send_climate_command(
                     entity_id,
                     "set_fan_mode",
@@ -502,6 +671,8 @@ class ClimateController:
             _LOGGER.warning("Climate retry for %s failed: %s", entity_id, err)
             self._control_issues[entity_id] = f"retry service call failed: {err}"
             self._notify_status_changed()
+            return
+        if self._observation_generations.get(entity_id) != generation:
             return
         if mode_succeeded and temp_succeeded and fan_succeeded:
             self._schedule_observed_state_check(

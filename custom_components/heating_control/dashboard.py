@@ -11,6 +11,7 @@ Key features:
 - Thermostat cards in responsive grid
 - Quick action buttons for common operations
 """
+
 from __future__ import annotations
 
 import logging
@@ -41,6 +42,7 @@ from .const import (
     DEVICE_SWITCH_ENTITY_TEMPLATE,
     DOMAIN,
     ENTITY_DECISION_DIAGNOSTICS,
+    ENTITY_HEATING_OUTLOOK,
     ENTITY_OUTDOOR_TEMP_BAND,
     ENTITY_PRESENCE,
     MASTER_SWITCH_ENTITY_ID,
@@ -89,7 +91,9 @@ async def async_get_strategy(hass: HomeAssistant, config: dict[str, Any]) -> Str
 class HeatingControlDashboardStrategy(Strategy):
     """Strategy that builds a Smart Heating dashboard from integration data."""
 
-    def __init__(self, hass: HomeAssistant, config: Optional[dict[str, Any]] = None) -> None:
+    def __init__(
+        self, hass: HomeAssistant, config: Optional[dict[str, Any]] = None
+    ) -> None:
         """Initialise the strategy."""
         super().__init__(hass, config or {})
 
@@ -129,7 +133,14 @@ class HeatingControlDashboardStrategy(Strategy):
             cards.append(self._build_header_card())
 
             # Quick status grid with buttons
-            cards.append(self._build_status_grid(entry_id, snapshot, tracker_entities, coordinator))
+            cards.append(
+                self._build_status_grid(
+                    entry_id, snapshot, tracker_entities, coordinator
+                )
+            )
+
+            # Informational gas-vs-electric outlook (live card; reads the sensor, no actuation)
+            cards.append(self._build_outlook_section())
 
             # Climate controls section
             climate_cards = self._build_climate_grid(climate_entities)
@@ -182,8 +193,39 @@ class HeatingControlDashboardStrategy(Strategy):
             "content": "## Smart Heating Dashboard",
         }
 
+    @staticmethod
+    def _build_outlook_section() -> Dict[str, Any]:
+        """Live outlook: custom card plus a native markdown fallback with the same facts."""
+        entity = ENTITY_HEATING_OUTLOOK
+        return {
+            "type": "vertical-stack",
+            "cards": [
+                {"type": "custom:heating-control-outlook-card", "entity": entity},
+                {
+                    "type": "markdown",
+                    "content": (
+                        "**Outlook status:** {{ states('" + entity + "') }}"
+                        "{% set a = state_attr('" + entity + "', 'reason') %}"
+                        "{% if a %} — {{ a | replace('_', ' ') }}{% endif %}  \n"
+                        "Horizon: {{ state_attr('"
+                        + entity
+                        + "', 'horizon_start_local') }} → "
+                        "{{ state_attr('" + entity + "', 'horizon_end_local') }} "
+                        "({{ state_attr('"
+                        + entity
+                        + "', 'covered_hours') }} h published). "
+                        "Informational only; not a schedule."
+                    ),
+                },
+            ],
+        }
+
     def _build_status_grid(
-        self, entry_id: str, snapshot: Optional["HeatingStateSnapshot"], tracker_entities: Sequence[str], coordinator=None
+        self,
+        entry_id: str,
+        snapshot: Optional["HeatingStateSnapshot"],
+        tracker_entities: Sequence[str],
+        coordinator=None,
     ) -> Dict[str, Any]:
         """Build a grid of status buttons for at-a-glance system state."""
         diagnostics = getattr(snapshot, "diagnostics", None) if snapshot else None
@@ -208,18 +250,28 @@ class HeatingControlDashboardStrategy(Strategy):
                 CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
                 DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
             )
-            outdoor_temp_threshold = config.get(CONF_OUTDOOR_TEMP_THRESHOLD, DEFAULT_OUTDOOR_TEMP_THRESHOLD)
+            outdoor_temp_threshold = config.get(
+                CONF_OUTDOOR_TEMP_THRESHOLD, DEFAULT_OUTDOOR_TEMP_THRESHOLD
+            )
             outdoor_cool_threshold = config.get(
                 CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
                 DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD,
             )
 
         # Get outdoor temperature state from diagnostics
-        outdoor_temp = getattr(diagnostics, "outdoor_temp", None) if diagnostics else None
-        outdoor_temp_state = getattr(diagnostics, "outdoor_temp_state", "mild") if diagnostics else "mild"
+        outdoor_temp = (
+            getattr(diagnostics, "outdoor_temp", None) if diagnostics else None
+        )
+        outdoor_temp_state = (
+            getattr(diagnostics, "outdoor_temp_state", "mild")
+            if diagnostics
+            else "mild"
+        )
 
         # Check if master climate automation is enabled
-        auto_heating_enabled = getattr(diagnostics, "auto_heating_enabled", True) if diagnostics else True
+        auto_heating_enabled = (
+            getattr(diagnostics, "auto_heating_enabled", True) if diagnostics else True
+        )
 
         buttons: List[Dict[str, Any]] = [
             # Master on/off switch
@@ -248,7 +300,11 @@ class HeatingControlDashboardStrategy(Strategy):
             {
                 "type": "button",
                 "name": f"{active_schedules}/{total_schedules}",
-                "icon": "mdi:calendar-check" if active_schedules > 0 else "mdi:calendar-blank",
+                "icon": (
+                    "mdi:calendar-check"
+                    if active_schedules > 0
+                    else "mdi:calendar-blank"
+                ),
                 "icon_height": "50px",
                 "show_name": True,
                 "show_icon": True,
@@ -286,18 +342,21 @@ class HeatingControlDashboardStrategy(Strategy):
         # and icon update live via WebSocket instead of being frozen in the static
         # layout string that is generated once per page load.
         if outdoor_temp_sensor:
-            buttons.insert(1, {
-                "type": "button",
-                "entity": ENTITY_OUTDOOR_TEMP_BAND,
-                "name": f"Outdoor ({outdoor_very_cold_threshold:g}°/{outdoor_temp_threshold:g}°/{outdoor_cool_threshold:g}°)",
-                "icon_height": "50px",
-                "show_name": True,
-                "show_state": True,
-                "tap_action": {"action": "more-info"},
-            })
+            buttons.insert(
+                1,
+                {
+                    "type": "button",
+                    "entity": ENTITY_OUTDOOR_TEMP_BAND,
+                    "name": f"Outdoor ({outdoor_very_cold_threshold:g}°/{outdoor_temp_threshold:g}°/{outdoor_cool_threshold:g}°)",
+                    "icon_height": "50px",
+                    "show_name": True,
+                    "show_state": True,
+                    "tap_action": {"action": "more-info"},
+                },
+            )
 
         grid: Dict[str, Any] = {
-            "type": "grid",
+            "type": "custom:heating-control-responsive-grid",
             "square": False,
             "columns": 6 if outdoor_temp_sensor else 5,
             "cards": buttons,
@@ -306,8 +365,7 @@ class HeatingControlDashboardStrategy(Strategy):
         # Add presence trackers if configured
         if tracker_entities:
             tracker_items = [
-                {"entity": t, "name": self._friendly_name(t)}
-                for t in tracker_entities
+                {"entity": t, "name": self._friendly_name(t)} for t in tracker_entities
             ]
             return {
                 "type": "vertical-stack",
@@ -347,7 +405,7 @@ class HeatingControlDashboardStrategy(Strategy):
             "cards": [
                 {"type": "markdown", "content": "### Climate Controls"},
                 {
-                    "type": "grid",
+                    "type": "custom:heating-control-responsive-grid",
                     "columns": column_count,
                     "square": False,
                     "cards": thermostat_cards,
@@ -395,7 +453,9 @@ class HeatingControlDashboardStrategy(Strategy):
                 target_temp = device_decision.target_temp
                 temp_str = f" @ {target_temp:g}°" if target_temp is not None else ""
                 status_text = f"{schedule_name} | {hvac_mode.title()}{temp_str}"
-                status_icon = STATUS_ON if device_decision.should_be_active else STATUS_IDLE
+                status_icon = (
+                    STATUS_ON if device_decision.should_be_active else STATUS_IDLE
+                )
             else:
                 status_text = "Idle - no active schedule"
                 status_icon = STATUS_IDLE
@@ -406,12 +466,14 @@ class HeatingControlDashboardStrategy(Strategy):
                 {"type": "text", "name": "Status", "text": status_text},
             ]
 
-            device_cards.append({
-                "type": "entities",
-                "title": f"{status_icon} {device_name}",
-                "entities": card_entities,
-                "state_color": True,
-            })
+            device_cards.append(
+                {
+                    "type": "custom:heating-control-schedule-card",
+                    "title": f"{status_icon} {device_name}",
+                    "entities": card_entities,
+                    "state_color": True,
+                }
+            )
 
         if not device_cards:
             return None
@@ -423,7 +485,7 @@ class HeatingControlDashboardStrategy(Strategy):
             "cards": [
                 {"type": "markdown", "content": "### Device Status"},
                 {
-                    "type": "grid",
+                    "type": "custom:heating-control-responsive-grid",
                     "columns": column_count,
                     "square": False,
                     "cards": device_cards,
@@ -463,7 +525,7 @@ class HeatingControlDashboardStrategy(Strategy):
             elif decision.is_active:
                 status = "Superseded"
             elif decision.in_time_window:
-                status = "Window open"
+                status = "In time window"
             else:
                 status = "Idle"
 
@@ -477,10 +539,18 @@ class HeatingControlDashboardStrategy(Strategy):
             # Build mode info
             mode_lines: List[str] = []
             if decision.hvac_mode_home:
-                temp = f" @ {decision.target_temp_home:g}°" if decision.target_temp_home else ""
+                temp = (
+                    f" @ {decision.target_temp_home:g}°"
+                    if decision.target_temp_home
+                    else ""
+                )
                 mode_lines.append(f"Home: {decision.hvac_mode_home.title()}{temp}")
             if decision.hvac_mode_away:
-                temp = f" @ {decision.target_temp_away:g}°" if decision.target_temp_away else ""
+                temp = (
+                    f" @ {decision.target_temp_away:g}°"
+                    if decision.target_temp_away
+                    else ""
+                )
                 mode_lines.append(f"Away: {decision.hvac_mode_away.title()}{temp}")
 
             # Presence status
@@ -493,7 +563,9 @@ class HeatingControlDashboardStrategy(Strategy):
 
             temp_condition = getattr(decision, "temp_condition", "always")
             temp_condition_met = getattr(decision, "temp_condition_met", True)
-            condition_badge, condition_label = self._format_schedule_band(temp_condition)
+            condition_badge, condition_label = self._format_schedule_band(
+                temp_condition
+            )
             band_match_str = ""
             if temp_condition != "always":
                 if temp_condition_met:
@@ -503,14 +575,18 @@ class HeatingControlDashboardStrategy(Strategy):
 
             # Devices info
             if controlling_count > 0:
-                device_names = [self._friendly_name(d) for d in controlling_devices[:2]]
+                device_names = [self._friendly_name(d) for d in controlling_devices]
                 if controlling_count > 2:
-                    devices_str = f"Controlling: {', '.join(device_names)} +{controlling_count - 2}"
+                    devices_str = f"Controlling: {', '.join(device_names)}"
                 else:
                     devices_str = f"Controlling: {', '.join(device_names)}"
             else:
                 cfg_count = decision.device_count
-                devices_str = f"Configured: {cfg_count} device{'s' if cfg_count != 1 else ''}" if cfg_count else "—"
+                devices_str = (
+                    f"Configured: {cfg_count} device{'s' if cfg_count != 1 else ''}"
+                    if cfg_count
+                    else "—"
+                )
 
             # Build card with switch and info
             card_entities: List[Dict[str, Any]] = [
@@ -521,27 +597,39 @@ class HeatingControlDashboardStrategy(Strategy):
             ]
 
             if presence_str:
-                card_entities.append({"type": "text", "name": "Presence", "text": presence_str})
+                card_entities.append(
+                    {"type": "text", "name": "Presence", "text": presence_str}
+                )
 
             if band_match_str:
-                card_entities.append({"type": "text", "name": "Band Match", "text": band_match_str})
+                card_entities.append(
+                    {"type": "text", "name": "Band Match", "text": band_match_str}
+                )
 
             for mode_line in mode_lines:
-                card_entities.append({"type": "text", "name": "Mode", "text": mode_line})
+                card_entities.append(
+                    {"type": "text", "name": "Mode", "text": mode_line}
+                )
 
             if decision.target_fan:
-                card_entities.append({"type": "text", "name": "Fan", "text": decision.target_fan})
+                card_entities.append(
+                    {"type": "text", "name": "Fan", "text": decision.target_fan}
+                )
 
-            card_entities.append({"type": "text", "name": "Devices", "text": devices_str})
+            card_entities.append(
+                {"type": "text", "name": "Devices", "text": devices_str}
+            )
 
             # Schedule card with status icon in title
             status_icon = self._get_schedule_status_icon(decision)
-            schedule_cards.append({
-                "type": "entities",
-                "title": f"{status_icon} [{condition_badge}] {decision.name}",
-                "entities": card_entities,
-                "state_color": True,
-            })
+            schedule_cards.append(
+                {
+                    "type": "custom:heating-control-schedule-card",
+                    "title": f"{status_icon} [{condition_badge}] {decision.name}",
+                    "entities": card_entities,
+                    "state_color": True,
+                }
+            )
 
         if not schedule_cards:
             return None
@@ -553,7 +641,7 @@ class HeatingControlDashboardStrategy(Strategy):
             "cards": [
                 {"type": "markdown", "content": "### Schedules"},
                 {
-                    "type": "grid",
+                    "type": "custom:heating-control-responsive-grid",
                     "columns": column_count,
                     "square": False,
                     "cards": schedule_cards,
@@ -573,7 +661,10 @@ class HeatingControlDashboardStrategy(Strategy):
             "warm": ("WARM", "Warm"),
         }.get(
             temp_condition,
-            (temp_condition.replace("_", " ").upper(), temp_condition.replace("_", " ").title()),
+            (
+                temp_condition.replace("_", " ").upper(),
+                temp_condition.replace("_", " ").title(),
+            ),
         )
 
     def _resolve_coordinator(self):
@@ -698,7 +789,7 @@ class HeatingControlDashboardStrategy(Strategy):
                     "type": "sections",
                     "sections": [
                         {
-                            "type": "grid",
+                            "type": "custom:heating-control-responsive-grid",
                             "cards": [
                                 {
                                     "type": "markdown",

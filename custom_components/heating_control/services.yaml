@@ -28,3 +28,23 @@ set_schedule_enabled:
       required: true
       selector:
         boolean:
+
+set_manual_override:
+  name: Set bounded manual intent
+  description: Hold house-feedback reconciliation only. Call before adjusting a managed device. Legacy schedule transitions and safety remain authoritative. Zero cancels; maximum two hours. Does not command hardware.
+  fields:
+    entry_id:
+      selector:
+        text:
+    entity_id:
+      required: true
+      selector:
+        entity:
+          domain: climate
+    duration_seconds:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 7200
+          unit_of_measurement: s

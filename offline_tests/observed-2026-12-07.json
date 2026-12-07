@@ -1,0 +1,55 @@
+{
+  "observed_at": "2026-12-07T01:51:28Z",
+  "price_verification": {
+    "gas_energy_pdf_confirmed": true,
+    "tariff_card": "December 2026 fixed residential Flanders, VAT included",
+    "gas_all_in_confirmed": false,
+    "electricity_formula": "(0.22424 * 1.02 + 0.0034 + 0.116071) * 1.06 = 0.369087548",
+    "dispatch_acceptance_gate": "BLOCKED: gas all-in scope and COP curve unverified"
+  },
+  "gas": {
+    "value": 0.091,
+    "age_seconds": 21367,
+    "unit": "EUR/kWh",
+    "vat_included": true,
+    "scope": "energy_only",
+    "fixed": true
+  },
+  "electricity": {
+    "value": 0.369087548,
+    "age_seconds": 0,
+    "unit": "EUR/kWh",
+    "vat_included": true,
+    "scope": "variable_all_in"
+  },
+  "temperature": 4.2,
+  "temperature_age": 6504,
+  "options": {
+    "mode": "observe",
+    "eta_hhv": 0.9,
+    "curve": [
+      [
+        -7,
+        2
+      ],
+      [
+        2,
+        3
+      ],
+      [
+        7,
+        4
+      ],
+      [
+        12,
+        4.5
+      ]
+    ],
+    "cop_source": "assumed_midea_blanc2",
+    "qlima_proxy_source": "assumed_midea_blanc2",
+    "uncertainty": 0.25,
+    "comfort_demand": true,
+    "gas_eligible": true,
+    "airco_eligible": false
+  }
+}

@@ -88,6 +88,8 @@ __all__ = [
     "ENTITY_EVERYONE_AWAY",  # Deprecated: kept for migration
     "ENTITY_PRESENCE",
     "ENTITY_OUTDOOR_TEMP_BAND",
+    "ENTITY_HEATING_OUTLOOK",
+    "SENSOR_HEATING_OUTLOOK",
     # Dashboard
     "DASHBOARD_TITLE",
     "DASHBOARD_ICON",
@@ -222,6 +224,7 @@ BINARY_SENSOR_PRESENCE = "presence"
 
 SENSOR_DECISION_DIAGNOSTICS = "decision_diagnostics"
 SENSOR_OUTDOOR_TEMP_BAND = "outdoor_temp_band"
+SENSOR_HEATING_OUTLOOK = "heating_outlook"
 
 # Update interval (seconds)
 # How often the coordinator checks schedules and evaluates state transitions
@@ -248,6 +251,7 @@ MASTER_SWITCH_ENTITY_ID = "switch.heating_control_master"
 # Entity IDs
 ENTITY_DECISION_DIAGNOSTICS = "sensor.heating_control_decision_diagnostics"
 ENTITY_OUTDOOR_TEMP_BAND = "sensor.heating_control_outdoor_temp_band"
+ENTITY_HEATING_OUTLOOK = "sensor.heating_control_heating_outlook"
 ENTITY_EVERYONE_AWAY = "binary_sensor.heating_control_everyone_away"  # Deprecated: kept for migration
 ENTITY_PRESENCE = "binary_sensor.heating_control_presence"
 

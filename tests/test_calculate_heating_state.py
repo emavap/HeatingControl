@@ -61,6 +61,7 @@ def make_coordinator(hass: DummyHass, config: dict) -> HeatingControlCoordinator
     coordinator._previous_presence_state = None
     coordinator._previous_outdoor_temp_state = None
     coordinator._force_update = False
+    coordinator._economic_diagnostics = {}
     return coordinator
 
 
