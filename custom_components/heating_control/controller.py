@@ -117,6 +117,33 @@ class ClimateController:
             self.clear_history(d.entity_id for d in decisions)
             return await self._async_apply_locked(decisions, preserve_history=all_members)
 
+    async def async_master_off(self, entities: Iterable[str]) -> list[str]:
+        """Turn every listed device off through the single writer.
+
+        Serialized with every other command on ``_command_lock``, honors
+        per-device ``device_off_temperatures`` (frost-setpoint devices are set
+        to their low temperature, never ``off``), and revokes any pending
+        verification retry before sending so a stale retry cannot re-enable
+        heat after master-off. Returns the entity ids whose service call
+        timed out.
+        """
+        lock = self.__dict__.setdefault('_command_lock', asyncio.Lock())
+        async with lock:
+            if self._retired:
+                return []
+            self._timed_out_devices.clear()
+            targets = {e for e in entities if isinstance(e, str)}
+            # Revoke pending retries and drop history so a device manually
+            # turned on since our last command is still forced off.
+            for entity in targets:
+                self._invalidate_observation(entity)
+                self._history.pop(entity, None)
+            for entity in targets:
+                await self._apply_device(
+                    DeviceDecision(entity, False, (), "off", None, None)
+                )
+            return list(self._timed_out_devices)
+
     async def _async_apply_locked(
         self,
         device_decisions: Iterable[DeviceDecision],

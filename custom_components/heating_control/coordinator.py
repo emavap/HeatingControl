@@ -487,6 +487,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         if band == 'unavailable':
             band = self._previous_outdoor_temp_state
         device_cfg = self.config.get('device_economics', {})
+        if not isinstance(device_cfg, dict):
+            device_cfg = {}
         for key, zone in zones.items():
             members = zone['members']
             info = {'mode': mode, 'estimated': True}
@@ -496,7 +498,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 info['reason'] = 'unavailable_or_no_true_off'
                 self._economic_handover.pop(key, None)
                 continue
-            gas = next(e for e in members if device_cfg[e]['heat_source'] == 'gas')
+            gas = next(e for e in members if (device_cfg.get(e) or {}).get('heat_source') == 'gas')
             for e, st in zip(members, states):
                 if self._economic_last_state.get(e) == 'heat' and st.state != 'heat':
                     self._economic_off_at[e] = now
@@ -1048,7 +1050,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         )
 
         device_decisions = apply_price_gate(
-            config, self.hass.states, device_decisions, outdoor_temp
+            config, self.hass.states, device_decisions
         )
 
         diagnostics = DiagnosticsSnapshot(
@@ -1916,20 +1918,16 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
 
         _LOGGER.info("Master heating control %s", "enabled" if enabled else "disabled")
 
-        # When disabling, immediately turn off all climate devices
+        # When disabling, turn off all climate devices through the single
+        # writer (serialized, honors per-device off-temperatures, revokes any
+        # pending verification retry so heat cannot be re-sent after master-off).
         if not enabled:
             climate_devices = source.get(CONF_CLIMATE_DEVICES, [])
-            for device_entity_id in climate_devices:
-                try:
-                    await self.hass.services.async_call(
-                        "climate",
-                        "set_hvac_mode",
-                        {"entity_id": device_entity_id, "hvac_mode": "off"},
-                        blocking=True,
-                    )
-                    _LOGGER.debug("Turned off device %s", device_entity_id)
-                except Exception as err:
-                    _LOGGER.warning("Failed to turn off device %s: %s", device_entity_id, err)
+            timed_out = await self._controller.async_master_off(climate_devices)
+            for device_entity_id in timed_out:
+                _LOGGER.warning(
+                    "Failed to turn off device %s (timed out)", device_entity_id
+                )
 
         # Schedule background refresh
         self._force_update = True

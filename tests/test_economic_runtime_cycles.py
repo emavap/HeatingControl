@@ -231,10 +231,22 @@ def test_choose_capacity_gas_with_both_prices_missing_bypasses_only_economic_dwe
     z = dict(ZONE, heat_pump_capable_bands=["warm"], cop_by_band={"warm": 4.0})
     bad = costs(status="unavailable")
     bad["climate.h"]["status"] = "unavailable"
-    assert choose(z, bad, "very_cold", "climate.h", 0, 10**6)[:2] == ("climate.g", "accepted_capacity_switch")
-    assert choose(z, bad, "very_cold", "climate.h", 0, 10)[:2] == ("climate.g", "accepted_capacity_switch")
-    assert choose(z, bad, "very_cold", "climate.g", 0, 10)[:2] == ("climate.g", "capacity_gas_current")
-    assert choose(z, bad, "very_cold", None, 0, 10)[:2] == ("climate.g", "initial_source")
+    assert choose(z, bad, "cold", "climate.h", 0, 10**6)[:2] == ("climate.g", "accepted_capacity_switch")
+    assert choose(z, bad, "cold", "climate.h", 0, 10)[:2] == ("climate.g", "accepted_capacity_switch")
+    assert choose(z, bad, "cold", "climate.g", 0, 10)[:2] == ("climate.g", "capacity_gas_current")
+    assert choose(z, bad, "cold", None, 0, 10)[:2] == ("climate.g", "initial_source")
+
+
+def test_very_cold_hard_guard_overrides_declared_capacity_and_cop():
+    # Even when the user declares the heat pump capable in very_cold with a
+    # generous COP and cheap electricity, the hard gas guard must win.
+    z = dict(ZONE, heat_pump_capable_bands=["very_cold", "cold"],
+             cop_by_band={"very_cold": 6.0, "cold": 4.0})
+    c = costs(gas=0.14, elec=-0.10)
+    for current in ("climate.h", "climate.g", None):
+        cand, reason, _ = choose(z, c, "very_cold", current, 0, 10**6)
+        assert cand == "climate.g"
+        assert reason == "very_cold_gas_guard"
 
 
 @pytest.mark.asyncio

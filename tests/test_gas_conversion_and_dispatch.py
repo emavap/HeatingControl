@@ -9,7 +9,7 @@ import pytest
 
 import custom_components.heating_control.coordinator as coordinator_module
 from custom_components.heating_control.device_economics import device_costs
-from custom_components.heating_control.economic_dispatch import choose, validate_zones
+from custom_components.heating_control.economic_dispatch import choose, safe_source, validate_zones
 from custom_components.heating_control.gas_conversion import GasConversion
 from tests.conftest import DummyHass, DummyState
 from tests.test_calculate_heating_state import base_schedule, make_coordinator
@@ -165,6 +165,15 @@ def test_negative_electricity_chooses_heat_pump():
     assert choose(ZONE, costs(elec=-0.05), "mild", "climate.g", 0, 10**6, ("climate.h", 0))[0] == "climate.h"
 
 
+def test_safe_source_very_cold_never_returns_electric():
+    zone = {"members": ["climate.g", "climate.h"],
+            "heat_pump_capable_bands": ["very_cold", "cold"]}
+    assert safe_source(zone, "very_cold", "climate.h", "climate.g") == "climate.g"
+    assert safe_source(zone, "very_cold", "climate.g", "climate.g") == "climate.g"
+    assert safe_source(zone, "cold", "climate.h", "climate.g") == "climate.h"
+    assert safe_source(zone, "cold", "climate.g", "climate.g") == "climate.g"
+
+
 @pytest.mark.parametrize("bad", ["status", "scope", "band"])
 def test_invalid_stale_scope_band_and_restart_fail_safe(bad):
     c = costs(status="unavailable" if bad == "status" else "estimate")
@@ -207,6 +216,25 @@ def test_valid_zone_and_each_safety_requirement():
         validate_zones(c)
     c = zone_config()
     c["disabled_devices"] = ["climate.h"]
+    with pytest.raises(ValueError):
+        validate_zones(c)
+
+
+@pytest.mark.parametrize("bad", ["string", ["climate.g", "climate.h"], 7, None])
+def test_malformed_device_economics_fails_safe_value_error_not_attribute_error(bad):
+    # A corrupt .storage value must raise ValueError (caught by the coordinator's
+    # fail-safe-to-legacy guard), never AttributeError/TypeError that escapes to
+    # UpdateFailed.
+    c = zone_config()
+    c["device_economics"] = bad
+    with pytest.raises(ValueError):
+        validate_zones(c)
+
+
+@pytest.mark.parametrize("bad", ["string", 7, ["heat_source"], None])
+def test_malformed_device_economics_member_fails_safe_value_error(bad):
+    c = zone_config()
+    c["device_economics"]["climate.g"] = bad
     with pytest.raises(ValueError):
         validate_zones(c)
 

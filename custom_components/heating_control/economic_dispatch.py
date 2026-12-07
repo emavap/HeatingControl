@@ -24,7 +24,15 @@ def validate_zones(config):
         if set(members).intersection(config.get('device_off_temperatures', {})):
             raise ValueError('economic_requires_real_off_not_frost_setpoint')
         devices = config.get('device_economics', {})
-        if {devices.get(e, {}).get('heat_source') for e in members} != {'gas', 'heat_pump'}:
+        if not isinstance(devices, dict):
+            raise ValueError('device_economics_must_be_mapping')
+        heat_sources = set()
+        for e in members:
+            entry = devices.get(e)
+            if not isinstance(entry, dict):
+                raise ValueError('device_economics_member_must_be_mapping')
+            heat_sources.add(entry.get('heat_source'))
+        if heat_sources != {'gas', 'heat_pump'}:
             raise ValueError('zone_requires_configured_gas_and_heat_pump')
         if zone.get('exclusive_zone_control') is not True:
             raise ValueError('declare_exclusive_same_zone_not_whole_house')
@@ -69,11 +77,12 @@ def _members(zone, costs=None):
 def safe_source(zone, band, current, gas):
     """Comfort-preserving source that never needs a price: current if it can
     cover the band, else the gas member (the only unconditionally capable one)."""
+    if band == 'very_cold':
+        # Hard safety guard: never keep/return electric in the very-cold band.
+        return gas
     hp = next(e for e in zone['members'] if e != gas)
     if current == hp and band in zone['heat_pump_capable_bands']:
         return hp
-    if current == gas:
-        return gas
     return gas
 
 
@@ -91,6 +100,11 @@ def choose(zone, costs, band, current, confirmed_at, now, pending=None, gas=None
         hp = next(e for e in members if e != gas)
     if band not in BANDS:
         return current, 'outdoor_band_unknown', None
+    if band == 'very_cold':
+        # Hard safety guard: gas only in the very-cold band, regardless of any
+        # user-declared heat-pump capability or generous COP. Mirrors the
+        # whole-house arbiter's very_cold gas guard.
+        return gas, 'very_cold_gas_guard', None
     if band not in zone['heat_pump_capable_bands']:
         # Capacity is a comfort/safety rule: it bypasses only the ECONOMIC dwell. The coordinator
         # still performs the mandatory off-first interlock and the minimum-off protection.
