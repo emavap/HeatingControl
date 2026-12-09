@@ -18,6 +18,8 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .house_arbiter import arbitrate, validated_state
 from .device_economics import device_costs
 from .price_gate import apply_price_gate
+from .house18 import (GAS as HOUSE18_GAS, MEMBERS as HOUSE18_MEMBERS,
+                      select as select_house18, validate_state as validate_house18_state)
 from .economic_dispatch import validate_zones, choose, safe_source, zone_decisions
 from homeassistant.helpers.storage import Store
 
@@ -289,6 +291,14 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         snapshot, economic_members = await self._async_economic_selection(
             snapshot, should_apply_control, should_reset_history
         )
+        snapshot, house18_changed = await self._async_house18_selection(snapshot)
+        if house18_changed and not should_apply_control:
+            # Tariff crossing: ONLY changed House18 targets; preserve House16.
+            await self._async_apply_control(
+                [snapshot.device_decisions[e] for e in house18_changed
+                 if snapshot.device_decisions[e].hvac_mode is not None],
+                preserve_history=set(snapshot.device_decisions),
+            )
         if should_apply_control:
             _LOGGER.info("State transition detected, applying control decisions")
             if should_reset_history:
@@ -300,12 +310,12 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 else:
                     self._controller.clear_history()
             if economic_members:
-                timed_out_devices = await self._controller.async_apply(
+                timed_out_devices = await self._async_apply_control(
                     (d for e, d in snapshot.device_decisions.items() if e not in economic_members),
                     preserve_history=economic_members,
                 )
             else:
-                timed_out_devices = await self._controller.async_apply(snapshot.device_decisions.values())
+                timed_out_devices = await self._async_apply_control(snapshot.device_decisions.values())
             self._timed_out_devices = set(timed_out_devices)
             self._control_issues = self._controller.control_issues
             self._unconfirmed_devices = self._controller.unconfirmed_devices
@@ -346,6 +356,111 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
 
         return snapshot
 
+    async def _async_apply_control(self, decisions, *, preserve_history=()):
+        """Recheck explicit intent atomically with dispatch (same lock order as API)."""
+        if self.config.get('house18_economic_control') is not True:
+            return await self._controller.async_apply(decisions, preserve_history=preserve_history)
+        lock = self.__dict__.setdefault('_house_lock', asyncio.Lock())
+        async with lock:
+            decisions = list(decisions)
+            manual = validated_state(getattr(self, '_house_state', {}), time.time()).get('confirmed_manual', {})
+            if HOUSE18_MEMBERS.intersection(manual):
+                preserve_history = set(preserve_history) | HOUSE18_MEMBERS
+                decisions = [d for d in decisions if d.entity_id not in HOUSE18_MEMBERS]
+            return await self._controller.async_apply(decisions, preserve_history=preserve_history)
+
+    async def _async_house18_selection(self, snapshot):
+        """One schedule engine, scoped virtual band, persistent hysteresis."""
+        if self.config.get('house18_economic_control') is not True:
+            return snapshot, set()
+        lock = self.__dict__.setdefault('_house_lock', asyncio.Lock())
+        async with lock:
+            now = time.time()
+            if not hasattr(self, '_house18_store'):
+                self._house18_store = Store(self.hass, 1, 'heating_control_house18_' + self.config_entry.entry_id)
+                self._house18_state = validate_house18_state(await self._house18_store.async_load(), now)
+            if not hasattr(self, '_house_store'):
+                self._house_store = Store(self.hass, 1, 'heating_control_house_' + self.config_entry.entry_id)
+                self._house_state = validated_state(await self._house_store.async_load(), now)
+            manual = validated_state(self._house_state, now).get('confirmed_manual', {})
+            # Preserve the full schedule engine, including per-schedule presence
+            # and bathroom exceptions; merge ONLY mapped House18 devices.
+            config = dict(self.config)
+            _, builders, scheduled = self._evaluate_schedules(
+                config, snapshot.diagnostics.now_time, snapshot.anyone_home,
+                snapshot.diagnostics.auto_heating_enabled, 'very_cold')
+            cold = self._finalize_device_decisions(config, builders, scheduled, snapshot.diagnostics.now_time)
+            actual = snapshot.device_decisions
+            source, reason, next_state = select_house18(
+                config, self.hass.states, actual, cold, snapshot.diagnostics.outdoor_temp,
+                now, self._house18_state)
+            held = {e: until for e, until in manual.items() if e in HOUSE18_MEMBERS}
+            if held:
+                reason = 'confirmed_manual_hold'
+                next_state = self._house18_state or {}
+                source = next_state.get('source', 'legacy')
+            desired = dict(actual)
+            if source == 'gas':
+                for e in HOUSE18_MEMBERS & set(actual):
+                    if e in cold and actual[e].hvac_mode is not None:
+                        desired[e] = cold[e]
+            if next_state != self._house18_state:
+                await self._house18_store.async_save(next_state)
+            self._house18_state = next_state
+            decisions = dict(desired)
+            pending = []
+            if held:
+                pending = list(HOUSE18_MEMBERS & set(actual))
+            elif source == 'gas':
+                g = desired.get(HOUSE18_GAS)
+                if g and g.should_be_active and not self._house18_observed(g):
+                    # Confirm gas comfort setpoint before removing room heat.
+                    pending = [e for e in HOUSE18_MEMBERS if e != HOUSE18_GAS
+                               and e in desired and not desired[e].should_be_active]
+            elif source == 'electric':
+                rooms = [d for e, d in desired.items() if e in HOUSE18_MEMBERS
+                         and e != HOUSE18_GAS and d.should_be_active and d.hvac_mode == 'heat']
+                if rooms and not all(self._house18_observed(d) for d in rooms):
+                    # Confirm scheduled rooms before existing gas-frost behavior.
+                    pending = [HOUSE18_GAS] if HOUSE18_GAS in desired else []
+            for e in pending:
+                decisions[e] = replace(desired[e], hvac_mode=None)
+            previous = getattr(self, '_house18_previous_decisions', {})
+            changed = {e for e in HOUSE18_MEMBERS & set(decisions)
+                       if decisions[e] != previous.get(e)}
+            self._house18_previous_decisions = dict(decisions)
+            def target_record(entity, decision):
+                record = decision.as_dict()
+                frost = config.get(CONF_DEVICE_OFF_TEMPERATURES, {}).get(entity)
+                if entity == HOUSE18_GAS and decision.hvac_mode == 'off' and frost is not None:
+                    record.update(hvac_mode='heat', target_temp=frost, off_semantics='frost_setpoint')
+                return record
+            self._economic_diagnostics['house18'] = {
+                'selected_source': source, 'reason': reason,
+                'actual_outdoor_band': snapshot.diagnostics.outdoor_temp_state,
+                'schedule_band': 'very_cold' if source == 'gas' else 'actual',
+                'partial_electric_coverage': True, 'estimated': True,
+                'gas_burner_status': 'not_inferred', 'pending_confirmation': pending,
+                'manual_until': held,
+                'desired': {e: target_record(e, d) for e, d in desired.items() if e in HOUSE18_MEMBERS},
+                'dispatch': {e: target_record(e, d) for e, d in decisions.items() if e in HOUSE18_MEMBERS},
+            }
+            diagnostics = replace(snapshot.diagnostics, active_devices=sum(
+                d.should_be_active for d in desired.values()))
+            return replace(snapshot, device_decisions=decisions, diagnostics=diagnostics), changed
+
+    def _house18_observed(self, decision):
+        """HVAC and target acknowledgement only; never burner/output proof."""
+        state = self.hass.states.get(decision.entity_id)
+        if state is None or state.state != decision.hvac_mode:
+            return False
+        if decision.target_temp is None:
+            return True
+        try:
+            return abs(float(state.attributes.get('temperature')) - decision.target_temp) <= .5
+        except (TypeError, ValueError):
+            return False
+
     async def async_set_manual_override(self, entity_id, duration_seconds):
         """Explicit intent only; 0 cancels, positive duration is capped at two hours.
 
@@ -373,7 +488,9 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             self._house_state = state
             command_lock = self._controller.__dict__.setdefault('_command_lock', asyncio.Lock())
             async with command_lock:
-                self._controller.clear_history([entity_id])
+                members = (HOUSE18_MEMBERS if self.config.get('house18_economic_control') is True
+                           and entity_id in HOUSE18_MEMBERS else [entity_id])
+                self._controller.clear_history(members)
         await self.async_request_refresh()
 
     async def _async_house_feedback(self, snapshot):
@@ -457,6 +574,9 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         """
         mode = self.config.get('source_selection_mode', 'legacy_temperature')
         self._economic_diagnostics = {'mode': mode, 'zones': {}}
+        if self.config.get('house18_economic_control') is True:
+            self._economic_diagnostics['reason'] = 'house18_gas_backed_profile_no_pair_dispatch'
+            return snapshot, set()
         if mode not in ('observe', 'economic'):
             return snapshot, set()  # No prices or storage required in disabled mode.
         try:
@@ -1049,9 +1169,10 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             now_hm,
         )
 
-        device_decisions = apply_price_gate(
-            config, self.hass.states, device_decisions
-        )
+        if config.get('house18_economic_control') is not True:
+            device_decisions = apply_price_gate(
+                config, self.hass.states, device_decisions
+            )
 
         diagnostics = DiagnosticsSnapshot(
             now_time=now_hm,

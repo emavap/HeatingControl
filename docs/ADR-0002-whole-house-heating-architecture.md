@@ -53,3 +53,42 @@ Prefer gas for equal/near-equal heating costs and overlapping uncertainty. Elect
 ## Second recovery review: cancellation and lifecycle (22:12)
 Review blocked actuator release again: a cancelled OFF during settle retained old heat-verifier authority, and unloaded controllers retained delayed retry authority. Fix: each device application invalidates prior observation generation before first await; cancellation never rolls back authority. Controller shutdown permanently retires dispatch, invalidates generations, cancels/drains tracked verification tasks and waits for shared command lock/in-flight services before replacement owner setup. Retired dispatch is gated before/after service await and scheduling. Successful unload invokes shutdown; setup defensively retires existing owner. Tests reproduce old heat19 verifier + cancelled off settle, delayed verifier after unload/setup, tracked task drain and in-flight retirement blocking further command steps.
 Pair economic selector now also prefers gas for near ties/overlap regardless of incumbent/no incumbent, using real heat_cost_price_interval lower gas bound and configurable margin, while preserving minimum dwell and savings-confirmation delay. Pair architecture still NOT enabled for this installation. Further targeted independent review required; no production writes.
+
+## House18 commissioned schedule policy (2026-12-09; not deployed)
+
+User23577 resolved comfort: gas-winning House18 must use its EXISTING very_cold
+behavior even when actual weather is mild. This supersedes the earlier transition-
+only, room-acceptance proposal. The existing schedule engine computes a separate
+very_cold counterfactual, merged only for mapped House18 devices (including any
+bathroom exception); House16 and actual outdoor diagnostics remain untouched.
+Electric-winning restores the unchanged actual-temperature schedule branch,
+including existing gas frost10. This specific user-accepted comfort/source-switch
+policy is NOT a complete electric coverage proof or generic whole-house handover
+permission. No coverage_complete or exclusive pair declarations are made.
+
+Every cycle reevaluates conservative scoped costs, gas-near-tie preference,25% COP
+uncertainty, persisted dwell/savings confirmation and fresh inputs. Only changed
+House18 targets enter the existing sole serialized controller on tariff crossings;
+selected desired/dispatch/reason diagnostics stay consistent across cycles.
+HVAC/setpoint acknowledgements guard comfort-source transitions, not burner firing.
+Explicit bounded manual intent freezes/revokes retry authority for the shared group;
+missing/unavailable gas or disabled gas comfort never suppresses scheduled rooms
+into an inactive fallback. Pair dispatch/generic gate remain excluded.
+See HOUSE18-ECONOMIC-ACTIVATION.md for activation/rollback and exact failure policy.
+Unit tests use the real schedule engine/controller; real-HA staging includes fixed
+mapped IDs at9.4C, expensive electricity gas19/livingOFF, tariff reverse to existing
+electric branch/frost10, no-churn, House16 isolation and restart persistence.
+No production writes or live hardware acceptance occurred.
+
+Targeted pre-production review fix: missing/stale/unknown prices or weather now
+immediately select available, managed gas / very_cold schedules, bypassing economic
+dwell and clearing pending confirmation (also from an electric/frost10 incumbent
+and cold start). Disabled/unavailable gas and inactive scheduled gas comfort retain
+actual legacy room comfort. Cooling/manual gates remain unchanged. Unit tests cover
+weather/gas/electric stale/missing/unknown, pending reset, fallback availability and
+House16 isolation; real-HA staging replays unknown electricity after electric restart.
+A supported economic_prices Boolean toggle now enables/disables House18 through the
+official HA options flow. It normalizes pair mode/generic gate to inert legacy,
+requires no false coverage declarations, and preserves unknown top-level options,
+disabled flags, trackers, schedules, device models and frost through a real options-
+manager enable/disable roundtrip. Raw live core.config_entries editing is NOT needed.

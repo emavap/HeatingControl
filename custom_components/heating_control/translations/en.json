@@ -60,7 +60,8 @@
           "policy_electricity_valid_from": "Electricity valid_from (optional ISO8601 with timezone; no invented dates)",
           "policy_electricity_valid_until": "Electricity valid_until (optional ISO8601 with timezone; no invented dates)",
           "source_selection_mode": "Source selection (legacy_temperature = unchanged default, observe = diagnostics only, economic = opt-in interlocked zone dispatch)",
-          "source_selection_price_gate": "Gas-default price gate (electric only when clearly cheaper than gas)"
+          "source_selection_price_gate": "Gas-default price gate (electric only when clearly cheaper than gas)",
+          "house18_economic_control": "House18 economic schedules (gas uses existing very-cold comfort; partial electric coverage)"
         }
       },
       "device_economics": {
@@ -226,7 +227,8 @@
           "policy_electricity_valid_from": "Electricity valid_from (optional ISO8601 with timezone; no invented dates)",
           "policy_electricity_valid_until": "Electricity valid_until (optional ISO8601 with timezone; no invented dates)",
           "source_selection_mode": "Source selection (legacy_temperature = unchanged default, observe = diagnostics only, economic = opt-in interlocked zone dispatch)",
-          "source_selection_price_gate": "Gas-default price gate (electric only when clearly cheaper than gas)"
+          "source_selection_price_gate": "Gas-default price gate (electric only when clearly cheaper than gas)",
+          "house18_economic_control": "House18 economic schedules (gas uses existing very-cold comfort; partial electric coverage)"
         }
       },
       "device_economics": {

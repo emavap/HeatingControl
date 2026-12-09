@@ -23,6 +23,10 @@ class EconomicsFlowMixin:
             self._global_settings.update(
                 {k: v for k, v in user_input.items() if not k.startswith("policy_")}
             )
+            if self._global_settings.get('house18_economic_control') is True:
+                # No false pair declaration is needed for this commissioned policy.
+                self._global_settings['source_selection_mode'] = 'legacy_temperature'
+                self._global_settings['source_selection_price_gate'] = False
             policies = dict(self._global_settings.get("price_policies", {}))
             for fuel in ("gas", "electricity"):
                 entity = user_input[fuel + "_price_entity"]
@@ -46,6 +50,9 @@ class EconomicsFlowMixin:
             self._global_settings["price_policies"] = policies
             return await self.async_step_gas_conversion()
         fields = {
+            vol.Required('house18_economic_control',
+                         default=self._global_settings.get('house18_economic_control', False)):
+                selector.BooleanSelector(),
             vol.Required('source_selection_mode', default=self._global_settings.get('source_selection_mode', 'legacy_temperature')):
                 selector.SelectSelector(selector.SelectSelectorConfig(options=list(MODES))),
             vol.Required(

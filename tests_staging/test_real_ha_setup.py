@@ -317,3 +317,99 @@ async def test_unload_retires_old_verifier_before_new_owner(hass,isolate):
     await old._async_verify_observed_state(G,'heat',19,None,retry_allowed=True,generation=100)
     assert calls==[]
     assert hass.data[DOMAIN][entry.entry_id]._controller is not old
+
+
+@pytest.mark.asyncio
+async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate):
+    """Fixed production IDs, simulated devices only; no live HA/network access."""
+    from custom_components.heating_control.house18 import GAS, ROOMS
+    gas, living, wing = GAS, ROOMS['living'], 'climate.independent_house16'
+    calls = []
+    for entity, target in ((gas, 10), (living, 19), (wing, 20)):
+        hass.states.async_set(entity, 'heat', {'temperature': target, 'hvac_modes': ['heat', 'off'],
+                                              'target_temp_step': .5})
+    attrs = {'unit_of_measurement': 'EUR/kWh', 'scope': 'variable_all_in'}
+    hass.states.async_set('sensor.gas_price', '.126', attrs)
+    hass.states.async_set('sensor.elec', '.9', attrs)
+    hass.states.async_set('sensor.house18_weather', '9.4', {'unit_of_measurement': '°C'})
+
+    async def handler(call):
+        entity = call.data['entity_id']
+        calls.append((entity, call.service, dict(call.data)))
+        old = hass.states.get(entity)
+        state, attributes = old.state, dict(old.attributes)
+        if 'hvac_mode' in call.data: state = call.data['hvac_mode']
+        if 'temperature' in call.data: attributes['temperature'] = call.data['temperature']
+        hass.states.async_set(entity, state, attributes)
+    for service in ('set_hvac_mode', 'set_temperature', 'set_fan_mode'):
+        hass.services.async_register('climate', service, handler)
+
+    def sched(id, entity, band, target):
+        return {'id': id, 'name': id, 'enabled': True, 'start_time': '00:00', 'end_time': '00:00',
+                'device_entities': [entity], 'temperature': target, 'hvac_mode': 'heat',
+                'fan_mode': None, 'only_when_home': False, 'temp_condition': band}
+    data = {
+        'house18_economic_control': True, 'source_selection_mode': 'legacy_temperature',
+        'house18_min_dwell_seconds': 60, 'house18_confirm_savings_seconds': 30,
+        'climate_devices': [gas, living, wing], 'automatic_heating_enabled': True,
+        'outdoor_temp_sensor': 'sensor.house18_weather', 'outdoor_temp_very_cold_threshold': 5,
+        'outdoor_temp_threshold': 18, 'outdoor_temp_cool_threshold': 25,
+        'device_off_temperatures': {gas: 10},
+        'schedules': [sched('gas_own', gas, 'very_cold', 19),
+                      sched('living_own', living, 'cold', 19), sched('house16_own', wing, 'cold', 20)],
+        'device_economics': {gas: {'heat_source': 'gas', 'efficiency': .9},
+                             living: {'heat_source': 'heat_pump', 'cop': 3}},
+        'gas_price_entity': 'sensor.gas_price', 'electricity_price_entity': 'sensor.elec',
+        'price_policies': {'sensor.gas_price': {'mode': 'fixed_declared'},
+                           'sensor.elec': {'mode': 'interval_dynamic', 'max_age_seconds': 7200}},
+    }
+    entry = MockConfigEntry(domain=DOMAIN, version=2, minor_version=4, data=data)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await refresh(hass, entry, isolate, advance=1)  # confirms gas setpoint before room-off
+    assert hass.states.get(gas).state == 'heat'
+    assert hass.states.get(gas).attributes['temperature'] == 19
+    assert hass.states.get(living).state == 'off'
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    diag = coordinator.data.diagnostics.as_dict()
+    assert diag['outdoor_temp'] == 9.4 and diag['outdoor_temp_state'] == 'cold'
+    selected = diag['source_selection']['house18']
+    assert selected['selected_source'] == 'gas'
+    assert selected['desired'][gas]['target_temp'] == 19
+    calls.clear()
+    hass.states.async_set('sensor.elec', '.01', attrs)
+    await refresh(hass, entry, isolate, advance=1)
+    assert coordinator.data.diagnostics.source_selection['house18']['selected_source'] == 'gas'
+    await refresh(hass, entry, isolate, advance=61)
+    await refresh(hass, entry, isolate, advance=1)
+    assert hass.states.get(living).state == 'heat'
+    assert hass.states.get(living).attributes['temperature'] == 19
+    assert hass.states.get(gas).state == 'heat'  # frost, NEVER burner-state inference
+    assert hass.states.get(gas).attributes['temperature'] == 10
+    assert not [c for c in calls if c[0] == wing]
+    assert coordinator.data.diagnostics.source_selection['house18']['selected_source'] == 'electric'
+    calls.clear()
+    await refresh(hass, entry, isolate, advance=1)
+    assert not calls
+    # Persisted selector survives owner replacement; no invented full-coverage declaration.
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert hass.data[DOMAIN][entry.entry_id].data.diagnostics.source_selection['house18']['selected_source'] == 'electric'
+    assert hass.states.get(gas).attributes['temperature'] == 10
+    # Unknown electricity after restart must restore whole-house gas immediately,
+    # despite the electric incumbent's economic dwell and its frost10 target.
+    calls.clear()
+    hass.states.async_set('sensor.elec', 'unknown', attrs)
+    await refresh(hass, entry, isolate, advance=1)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    selected = coordinator.data.diagnostics.source_selection['house18']
+    assert selected['selected_source'] == 'gas'
+    assert selected['reason'] == 'electric_price_or_scope_unavailable_gas_safety'
+    assert hass.states.get(gas).attributes['temperature'] == 19
+    await refresh(hass, entry, isolate, advance=1)
+    assert hass.states.get(living).state == 'off'
+    assert not [c for c in calls if c[0] == wing]
+    assert 'pending' not in coordinator._house18_state

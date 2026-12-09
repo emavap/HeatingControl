@@ -242,3 +242,65 @@ async def test_real_flow_no_gas_or_hp_keeps_existing_zones_and_new_zone_can_be_s
             assert result["type"] == "create_entry" and not result["data"].get("economic_zones")
         finally:
             await stop(hass)
+
+
+@pytest.mark.asyncio
+async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabled():
+    """No raw storage edits: actual HA flow manager saves and disables the toggle."""
+    with tempfile.TemporaryDirectory(prefix='heating-ha-options-') as directory:
+        hass = await make_hass(directory)
+        try:
+            mgr = Checked(hass.config_entries.flow, 'config')
+            r = await mgr.async_init('heating_control', context={'source': config_entries.SOURCE_USER})
+            fid = r['flow_id']
+            await mgr.async_configure(fid, {'automatic_heating_enabled': True, 'device_trackers': ['device_tracker.original'],
+                                            'outdoor_temp_sensor': 'sensor.weather'})
+            await mgr.async_configure(fid, {'climate_devices': [GAS, HP]})
+            r = await mgr.async_configure(fid, {'source_selection_mode': 'legacy_temperature',
+                'gas_price_entity': 'sensor.gas_price', 'electricity_price_entity': 'sensor.price'})
+            def defaults(result):
+                return {str(k): k.default() for k in result['data_schema'].schema
+                        if hasattr(k, 'default') and callable(k.default)}
+            r = await mgr.async_configure(fid, defaults(r))
+            r = await mgr.async_configure(fid, {'heat_source': 'gas', 'efficiency_percent': 90})
+            r = await mgr.async_configure(fid, {'heat_source': 'heat_pump', 'cop': 3.5, 'cop_source': 'user_estimate'})
+            assert r['step_id'] == 'add_schedule'
+            r = await mgr.async_configure(fid, {'add_schedule': False})
+            entry = hass.config_entries.async_entries('heating_control')[0]
+            original = {**entry.data, 'disabled_devices': [HP], 'unknown_future_option': {'keep': [1, 2]},
+                        'price_gate_coverage': {HP: GAS}, 'house18_min_dwell_seconds': 1800,
+                        'device_off_temperatures': {GAS: 10},
+                        'schedules': [{'id': 'preserve', 'name': 'Preserve', 'enabled': False,
+                                       'start_time': '00:00', 'end_time': '00:00', 'device_entities': [GAS],
+                                       'hvac_mode': 'heat', 'temperature': 19, 'temp_condition': 'very_cold'}]}
+            hass.config_entries.async_update_entry(entry, options=original)
+            for enabled in (True, False):
+                opts = Checked(hass.config_entries.options, 'options')
+                r = await opts.async_init(entry.entry_id)
+                fid = r['flow_id']
+                r = await opts.async_configure(fid, defaults(r))
+                r = await opts.async_configure(fid, defaults(r))
+                assert r['step_id'] == 'economic_prices'
+                fields = defaults(r)
+                assert fields['house18_economic_control'] is (not enabled)
+                if enabled:
+                    fields.update(source_selection_mode='economic', source_selection_price_gate=True)
+                r = await opts.async_configure(fid, {**fields, 'house18_economic_control': enabled})
+                r = await opts.async_configure(fid, defaults(r))
+                r = await opts.async_configure(fid, defaults(r))
+                r = await opts.async_configure(fid, defaults(r))
+                while r.get('step_id') == 'configure_device_off_temps':
+                    r = await opts.async_configure(fid, defaults(r))
+                assert r['step_id'] == 'manage_schedules'
+                r = await opts.async_configure(fid, {'action': 'done'})
+                assert r['type'] == 'create_entry'
+                saved = entry.options
+                assert saved['house18_economic_control'] is enabled
+                for key in ('disabled_devices', 'unknown_future_option', 'price_gate_coverage',
+                            'house18_min_dwell_seconds', 'schedules', 'device_off_temperatures',
+                            'device_trackers', 'climate_devices', 'device_economics'):
+                    assert saved[key] == original[key], key
+                assert saved['source_selection_mode'] == 'legacy_temperature'
+                assert not saved['source_selection_price_gate']
+        finally:
+            await stop(hass)
