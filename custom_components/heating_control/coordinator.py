@@ -49,6 +49,7 @@ from .const import (
     CONF_SCHEDULE_START,
     CONF_SCHEDULE_TEMP_CONDITION,
     CONF_SCHEDULE_TEMPERATURE,
+    CONF_RELATIVE_HEAT_RATIO,
     DEFAULT_FINAL_SETTLE,
     DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD,
     DEFAULT_OUTDOOR_TEMP_HYSTERESIS,
@@ -392,14 +393,15 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 snapshot.diagnostics.auto_heating_enabled, 'very_cold')
             cold = self._finalize_device_decisions(config, builders, scheduled, snapshot.diagnostics.now_time)
             actual = snapshot.device_decisions
+            costs = device_costs(
+                config, self.hass.states, datetime.fromtimestamp(now, timezone.utc))
             total_model = config.get('schedule_total_cost', {})
             total_proposal = None
             if isinstance(total_model, dict) and total_model.get('mode') == 'active':
                 from .total_cost import evaluate as evaluate_total_cost
                 try:
                     total_proposal = evaluate_total_cost(
-                        total_model, actual, cold, device_costs(
-                            config, self.hass.states, datetime.fromtimestamp(now, timezone.utc)),
+                        total_model, actual, cold, costs,
                         snapshot.diagnostics.outdoor_temp, now, anyone_home=snapshot.anyone_home)
                     total_proposal['observed_power_sensors'] = {
                         entity: {'sensor': sensor, 'state': getattr(self.hass.states.get(sensor), 'state', None),
@@ -417,9 +419,25 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                     _LOGGER.exception('Active total cost model failed; gas safety fallback')
                     total_proposal = {'mode':'active', 'selected_source':'gas',
                                       'reason':'total_cost_error', 'missing':['model_error']}
+            relative_model = config.get('relative_heat_ratio', {})
+            relative_proposal = None
+            if isinstance(relative_model, dict) and relative_model.get('mode') == 'active':
+                from .relative_ratio import evaluate as evaluate_relative
+                try:
+                    relative_proposal = evaluate_relative(
+                        relative_model, costs,
+                        {e: d.as_dict() for e, d in actual.items()},
+                        {sid: sd.as_dict() for sid, sd in snapshot.schedule_decisions.items()},
+                        gas_entity=HOUSE18_GAS,
+                        disabled=set(config.get('disabled_devices', [])),
+                        electric_scope=set(HOUSE18_MEMBERS) - {HOUSE18_GAS})
+                except Exception:
+                    _LOGGER.exception('Active relative ratio model failed; gas safety fallback')
+                    relative_proposal = {'mode':'active', 'selected_source':'gas',
+                                         'reason':'relative_ratio_error', 'missing':['model_error']}
             source, reason, next_state = select_house18(
                 config, self.hass.states, actual, cold, snapshot.diagnostics.outdoor_temp,
-                now, self._house18_state, total_proposal)
+                now, self._house18_state, total_proposal, relative_proposal)
             held = {e: until for e, until in manual.items() if e in HOUSE18_MEMBERS}
             if held:
                 reason = 'confirmed_manual_hold'
@@ -464,8 +482,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             from .schedule_cost import shadow_cost
             try:
                 total_cost = shadow_cost(
-                    actual, cold, device_costs(config, self.hass.states,
-                        datetime.fromtimestamp(now, timezone.utc)),
+                    actual, cold, costs,
                     anyone_home=snapshot.anyone_home,
                     outdoor_temp=snapshot.diagnostics.outdoor_temp)
             except Exception:  # Shadow failures must never interrupt commissioned control.
@@ -474,6 +491,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                               'dispatch_policy': 'existing_house18_policy'}
             self._economic_diagnostics['house18'] = {
                 'schedule_total_cost': total_proposal if total_proposal is not None else total_cost,
+                'relative_heat_ratio': relative_proposal,
                 'profile_metadata': {'gas_entity': HOUSE18_GAS,
                                      'electric_entities': sorted(HOUSE18_MEMBERS - {HOUSE18_GAS})},
                 'safety_limits': safety_limits(total_model if isinstance(total_model, dict) and
@@ -1861,6 +1879,68 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             return mode, None, None, best.get("schedule_id")
 
         return mode, temperature, fan_mode, best.get("schedule_id")
+
+    async def async_set_relative_heat_ratio(
+        self,
+        *,
+        mode: Optional[str] = None,
+        zone_groups: Optional[Dict[str, str]] = None,
+        allowed_ratios: Optional[List[float]] = None,
+        cop_uncertainty: Optional[float] = None,
+        gas_efficiency_uncertainty: Optional[float] = None,
+    ) -> None:
+        """Validate and persist the active relative heat-ratio policy.
+
+        Only provided fields are changed; existing values are preserved. Enabling
+        the policy requires the commissioned House18 adapter (the only writer
+        scope this heuristic is authorized to dispatch within).
+        """
+        from .relative_ratio import validate as validate_relative_ratio
+
+        config_entry = self.config_entry
+        source = config_entry.options or config_entry.data
+        current = dict(source.get(CONF_RELATIVE_HEAT_RATIO, {}) or {})
+        if mode is not None:
+            current["mode"] = mode
+        if zone_groups is not None:
+            current["zone_groups"] = dict(zone_groups)
+        if allowed_ratios is not None:
+            current["allowed_ratios"] = list(allowed_ratios)
+        if cop_uncertainty is not None:
+            current["cop_uncertainty"] = cop_uncertainty
+        if gas_efficiency_uncertainty is not None:
+            current["gas_efficiency_uncertainty"] = gas_efficiency_uncertainty
+        try:
+            validated = validate_relative_ratio(current)
+        except (ValueError, TypeError) as err:
+            raise ValueError(str(err)) from err
+        if validated.get("mode") == "active" and source.get("house18_economic_control") is not True:
+            raise ValueError("requires_commissioned_adapter")
+
+        update_kwargs: Dict[str, Dict] = {}
+        if config_entry.options:
+            new_options = dict(config_entry.options)
+            new_options[CONF_RELATIVE_HEAT_RATIO] = validated
+            update_kwargs["options"] = new_options
+        else:
+            new_data = dict(config_entry.data)
+            new_data[CONF_RELATIVE_HEAT_RATIO] = validated
+            update_kwargs["data"] = new_data
+
+        # Soft update: the coordinator reads config fresh each cycle; no full reload.
+        self._soft_update_count += 1
+        self.hass.config_entries.async_update_entry(config_entry, **update_kwargs)
+        self._force_update = True
+
+        async def _background_refresh() -> None:
+            try:
+                await self.async_refresh()
+            except Exception as err:
+                _LOGGER.warning("Background refresh failed after relative ratio update: %s", err)
+            finally:
+                self._soft_update_count = max(0, self._soft_update_count - 1)
+
+        self.hass.async_create_task(_background_refresh())
 
     async def async_set_schedule_enabled(
         self,

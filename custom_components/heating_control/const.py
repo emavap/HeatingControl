@@ -30,6 +30,7 @@ __all__ = [
     "CONF_CLIMATE_DEVICES",
     # Per-device off temperature
     "CONF_DEVICE_OFF_TEMPERATURES",
+    "CONF_RELATIVE_HEAT_RATIO",
     "DEFAULT_OFF_TEMPERATURE",
     # Temperature condition values
     "TEMP_CONDITION_ALWAYS",
@@ -74,6 +75,7 @@ __all__ = [
     "SERVICE_SET_SCHEDULE_ENABLED",
     "SERVICE_SET_DEVICE_ENABLED",
     "SERVICE_STOP_ALL",
+    "SERVICE_SET_RELATIVE_HEAT_RATIO",
     "ATTR_ENTRY_ID",
     "ATTR_SCHEDULE_ID",
     "ATTR_SCHEDULE_NAME",
@@ -135,6 +137,8 @@ CONF_SCHEDULE_TEMP_CONDITION = "temp_condition"
 CONF_CLIMATE_DEVICES = "climate_devices"
 # Per-device off temperature mapping (for thermostats that don't support HVAC off mode)
 CONF_DEVICE_OFF_TEMPERATURES = "device_off_temperatures"
+# Active relative heat-price ratio policy (validated JSON object, opt-in)
+CONF_RELATIVE_HEAT_RATIO = "relative_heat_ratio"
 # Default off temperature when device doesn't support off mode
 DEFAULT_OFF_TEMPERATURE = 10.0
 
@@ -235,6 +239,7 @@ UPDATE_INTERVAL = 60
 SERVICE_SET_SCHEDULE_ENABLED = "set_schedule_enabled"
 SERVICE_SET_DEVICE_ENABLED = "set_device_enabled"
 SERVICE_STOP_ALL = "stop_all"
+SERVICE_SET_RELATIVE_HEAT_RATIO = "set_relative_heat_ratio"
 
 # Service attributes
 ATTR_ENTRY_ID = "entry_id"

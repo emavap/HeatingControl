@@ -229,6 +229,22 @@ def test_safety_defaults_and_runtime_invalid_fallback():
         'cold_gas_guard_c':5,'weather_max_age_seconds':7200}
 
 
+def test_frontend_total_cost_card_checks():
+    """Run the node frontend render/interaction assertions as part of the suite."""
+    import os
+    import subprocess
+    import shutil
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not available")
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    res = subprocess.run(
+        [node, "tests/test_total_cost_card.cjs"],
+        capture_output=True, text=True, cwd=root,
+    )
+    assert res.returncode == 0, res.stderr or res.stdout
+
+
 @pytest.mark.asyncio
 async def test_stricter_configured_cold_guard_applies_and_reports(runtime):
     c,_,now=runtime

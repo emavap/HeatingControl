@@ -62,7 +62,8 @@
           "source_selection_mode": "Source selection (legacy_temperature = unchanged default, observe = diagnostics only, economic = opt-in interlocked zone dispatch)",
           "source_selection_price_gate": "Gas-default price gate (electric only when clearly cheaper than gas)",
           "house18_economic_control": "House18 economic schedules (gas uses existing very-cold comfort; partial electric coverage)",
-          "schedule_total_cost_json": "Schedule total-cost model (validated JSON: off/active, explicit engineering load bounds)"
+          "schedule_total_cost_json": "Schedule total-cost model (validated JSON: off/active, explicit engineering load bounds)",
+          "relative_heat_ratio_json": "Relative heat-price ratio policy (validated JSON: off/active, zone groups and allowed ratios)"
         }
       },
       "device_economics": {
@@ -230,7 +231,8 @@
           "source_selection_mode": "Source selection (legacy_temperature = unchanged default, observe = diagnostics only, economic = opt-in interlocked zone dispatch)",
           "source_selection_price_gate": "Gas-default price gate (electric only when clearly cheaper than gas)",
           "house18_economic_control": "House18 economic schedules (gas uses existing very-cold comfort; partial electric coverage)",
-          "schedule_total_cost_json": "Schedule total-cost model (validated JSON: off/active, explicit engineering load bounds)"
+          "schedule_total_cost_json": "Schedule total-cost model (validated JSON: off/active, explicit engineering load bounds)",
+          "relative_heat_ratio_json": "Relative heat-price ratio policy (validated JSON: off/active, zone groups and allowed ratios)"
         }
       },
       "device_economics": {

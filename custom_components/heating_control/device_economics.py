@@ -70,6 +70,7 @@ def migrate_config(config):
     result.setdefault("source_selection_mode", "legacy_temperature")
     result.setdefault("gas_conversion", {})
     result.setdefault("device_economics", {})
+    result.setdefault("relative_heat_ratio", {})
     result.setdefault("price_policies", {DEFAULT_GAS_PRICE: {"mode": "fixed_declared"}})
     result.setdefault("gas_price_entity", DEFAULT_GAS_PRICE)
     result.setdefault("electricity_price_entity", DEFAULT_ELECTRICITY_PRICE)

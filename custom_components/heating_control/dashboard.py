@@ -139,9 +139,12 @@ class HeatingControlDashboardStrategy(Strategy):
                 )
             )
 
-            # Informational gas-vs-electric outlook (live card; reads the sensor, no actuation)
+            # Informational gas-vs-electric outlook (live card; reads the sensor, no actuation).
+            # The entry_id is passed through the strategy config so the card's Save action
+            # can target the correct integration entry without guessing.
             cards.append({"type": "custom:heating-control-total-cost-card",
-                          "entity": ENTITY_DECISION_DIAGNOSTICS})
+                          "entity": ENTITY_DECISION_DIAGNOSTICS,
+                          "entry_id": entry_id})
 
             # Climate controls section
             climate_cards = self._build_climate_grid(climate_entities)

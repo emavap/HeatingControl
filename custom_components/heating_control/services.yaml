@@ -48,3 +48,45 @@ set_manual_override:
           min: 0
           max: 7200
           unit_of_measurement: s
+
+set_relative_heat_ratio:
+  name: Set relative heat-price ratio policy
+  description: >
+    Validate and persist the active relative heat-price ratio heuristic. Only
+    provided fields change; others are preserved. The dimensionless ratio is
+    (electric tariff / conservative COP) / (gas tariff / conservative efficiency);
+    electric runs only while the binding eligible-zone ratio is below the allowed
+    ratio for the counted zone count (1 / 2 / 3+ zones). Requires the commissioned
+    House18 adapter. This is a user-tuned heuristic, not a measured physical
+    optimization.
+  fields:
+    entry_id:
+      selector:
+        text:
+    mode:
+      selector:
+        select:
+          options:
+            - off
+            - active
+    zone_groups:
+      selector:
+        object: {}
+    allowed_ratios:
+      description: Three nonincreasing positive ratios for 1, 2 and 3-or-more zones.
+      selector:
+        object: {}
+    cop_uncertainty:
+      selector:
+        number:
+          min: 0
+          max: 0.75
+          step: 0.01
+          mode: box
+    gas_efficiency_uncertainty:
+      selector:
+        number:
+          min: 0
+          max: 0.5
+          step: 0.01
+          mode: box

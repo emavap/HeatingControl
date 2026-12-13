@@ -1,5 +1,13 @@
 # Schedule-aware total-cost selector (2.12.0 candidate)
 
+## Relationship to the relative heat-ratio policy
+
+The opt-in active relative heat-price ratio heuristic (see
+RELATIVE-HEAT-RATIO.md) is a dimensionless dispatch policy that needs no W/K,
+frost, rebound or evidence commissioning. When both it and this physical
+total-cost model are active, the relative ratio policy takes precedence for
+dispatch; this physical model remains optional and observational.
+
 ## Active, not shadow
 
 The supported economics options form accepts **Schedule total-cost model**, a
@@ -7,7 +15,9 @@ validated JSON object stored as schedule_total_cost. mode=active replaces the ol
 per-unit economic winner with total EUR/hour interval comparison. It is not a
 shadow setting. Missing/expired engineering evidence selects managed gas immediately
 and reports total_cost_missing_calibration; it does not pretend the load is zero.
-Disabling the model (mode=off) preserves commissioned v2.11.8 unit-cost policy.
+Disabling this model (mode=off) removes it from dispatch. If the relative
+heat-ratio policy is still active it takes precedence instead; only when both
+models are disabled does the commissioned v2.11.8 unit-cost policy apply.
 
 The pure total_cost.py model contains no installation IDs or schedule times.
 The currently commissioned runtime adapter remains scoped to existing House18
@@ -112,5 +122,7 @@ frost and House16 state; after supported update/config save verify only authoriz
 model fields changed. Confirm installed manifest, frontend registration/rendering,
 entity recovery, model mode=active, actual controlling reason (including safety/
 dwell), no pending hardware command errors, unchanged unrelated controls. Rollback:
-mode=off in the same supported flow restores old policy; HACS 2.11.8 plus backed-up
-settings is the code rollback. Do not restore raw live storage while HA runs.
+mode=off in the same supported flow removes this model from dispatch (the
+relative heat-ratio policy, if still active, then takes precedence); disabling
+both models restores the old policy. HACS 2.11.8 plus backed-up settings is the
+code rollback. Do not restore raw live storage while HA runs.

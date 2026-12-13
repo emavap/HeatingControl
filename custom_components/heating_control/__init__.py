@@ -53,6 +53,7 @@ from .const import (
     DASHBOARD_URL_PATH_TEMPLATE,
     DOMAIN,
     SERVICE_SET_SCHEDULE_ENABLED,
+    SERVICE_SET_RELATIVE_HEAT_RATIO,
 )
 from .coordinator import HeatingControlCoordinator
 from .dashboard import SUPPORTS_DASHBOARD_STRATEGY
@@ -80,6 +81,19 @@ SET_SCHEDULE_SCHEMA = vol.Schema(
         vol.Optional(ATTR_SCHEDULE_ID): cv.string,
         vol.Optional(ATTR_SCHEDULE_NAME): cv.string,
         vol.Required(CONF_SCHEDULE_ENABLED): cv.boolean,
+    }
+)
+
+SET_RELATIVE_HEAT_RATIO_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ENTRY_ID): cv.string,
+        vol.Optional("mode"): vol.In(("off", "active")),
+        vol.Optional("zone_groups"): {cv.string: cv.string},
+        vol.Optional("allowed_ratios"): vol.All(
+            [vol.Coerce(float)], vol.Length(min=3, max=3)
+        ),
+        vol.Optional("cop_uncertainty"): vol.Coerce(float),
+        vol.Optional("gas_efficiency_uncertainty"): vol.Coerce(float),
     }
 )
 
@@ -427,7 +441,7 @@ async def _async_setup_frontend(hass: HomeAssistant) -> None:
             hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=20261207-graph6"
         )
         frontend.add_extra_js_url(
-            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=20261213-total2"
+            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=20261213-ratio2"
         )
     except Exception:  # pylint: disable=broad-except
         hass.data.pop(FRONTEND_REGISTERED_KEY, None)
@@ -449,7 +463,7 @@ def _teardown_frontend(hass: HomeAssistant) -> None:
         hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=20261207-graph6"
     )
     frontend.remove_extra_js_url(
-        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=20261213-total2"
+        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=20261213-ratio2"
     )
 
 
@@ -781,6 +795,27 @@ async def _async_register_services(hass: HomeAssistant) -> None:
         async_handle_set_schedule_enabled,
         schema=SET_SCHEDULE_SCHEMA,
     )
+
+    async def async_handle_set_relative_heat_ratio(call: ServiceCall) -> None:
+        """Validate and persist the active relative heat-price ratio policy."""
+        coordinator = _resolve_coordinator_for_service(hass, call.data.get(ATTR_ENTRY_ID))
+        try:
+            await coordinator.async_set_relative_heat_ratio(
+                mode=call.data.get("mode"),
+                zone_groups=call.data.get("zone_groups"),
+                allowed_ratios=call.data.get("allowed_ratios"),
+                cop_uncertainty=call.data.get("cop_uncertainty"),
+                gas_efficiency_uncertainty=call.data.get("gas_efficiency_uncertainty"),
+            )
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_RELATIVE_HEAT_RATIO,
+        async_handle_set_relative_heat_ratio,
+        schema=SET_RELATIVE_HEAT_RATIO_SCHEMA,
+    )
     hass.data[SERVICES_REGISTERED_KEY] = True
 
 
@@ -791,6 +826,9 @@ async def _async_unregister_services(hass: HomeAssistant) -> None:
 
     if hass.services.has_service(DOMAIN, SERVICE_SET_SCHEDULE_ENABLED):
         hass.services.async_remove(DOMAIN, SERVICE_SET_SCHEDULE_ENABLED)
+
+    if hass.services.has_service(DOMAIN, SERVICE_SET_RELATIVE_HEAT_RATIO):
+        hass.services.async_remove(DOMAIN, SERVICE_SET_RELATIVE_HEAT_RATIO)
 
     if hass.services.has_service(DOMAIN, 'set_manual_override'):
         hass.services.async_remove(DOMAIN, 'set_manual_override')

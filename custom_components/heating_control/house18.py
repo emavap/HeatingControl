@@ -40,7 +40,7 @@ def available(states, entity):
     return s is not None and s.state not in ('unknown', 'unavailable')
 
 
-def select(config, states, actual, cold, outdoor_temp, now, saved, total_cost=None):
+def select(config, states, actual, cold, outdoor_temp, now, saved, total_cost=None, relative=None):
     """Return source, reason, persisted selection state. No service calls.
 
     Defaults: 30min dwell + 5min savings confirmation; hard cold/unavailable
@@ -86,7 +86,20 @@ def select(config, states, actual, cold, outdoor_temp, now, saved, total_cost=No
             or age is None or not 0 <= age <= limits['weather_max_age_seconds']):
         return safe_gas('weather_not_fresh_gas_safety')
     # No independently scheduled electric demand: use gas schedules; no invented room-on.
-    if total_cost is not None and total_cost.get('mode') == 'active':
+    if relative is not None and relative.get('mode') == 'active':
+        # Active relative heat-ratio policy takes precedence over the physical
+        # total-cost model: it needs no W/K commissioning and is the documented
+        # primary dispatch heuristic when enabled.
+        if relative.get('missing') or relative.get('reason') in (
+                'relative_ratio_invalid_configuration', 'relative_ratio_error',
+                'relative_ratio_scope_invalid'):
+            return safe_gas(relative['reason'])
+        if any(not available(states, e) for e in candidates):
+            return safe_gas('electric_unavailable_gas_fallback')
+        desired, reason = relative['selected_source'], relative['reason']
+        if not candidates:
+            desired, reason = 'gas', 'no_electric_heat_demand'
+    elif total_cost is not None and total_cost.get('mode') == 'active':
         if total_cost.get('missing') or total_cost.get('reason') in (
                 'total_cost_invalid_configuration', 'total_cost_error', 'total_cost_scope_invalid'):
             return safe_gas(total_cost['reason'])

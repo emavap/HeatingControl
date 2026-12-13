@@ -131,6 +131,9 @@ class DecisionDiagnosticsSensor(HeatingControlSensor):
 
         diagnostics.update(
             {
+                # Reliable identity for dashboard cards that were added manually
+                # (outside the strategy that already injects entry_id into config).
+                "entry_id": self._entry_id,
                 "active_devices": active_devices,
                 "total_devices": len(snapshot.device_decisions),
                 "everyone_away": snapshot.everyone_away,
