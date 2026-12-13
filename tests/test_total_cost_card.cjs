@@ -13,3 +13,16 @@ assert.strictEqual(summary('total_electric_clearly_cheaper',{}, {pending_confirm
 assert.strictEqual(summary('missing',{gas_total_eur_h:[null,null]}).gas,'—');
 assert.strictEqual(summary('zero',{gas_total_eur_h:[0,0]}).gas,'0.00');
 console.log('10 total-cost frontend formatting/reason assertions passed');
+const heat={should_be_active:true,hvac_mode:'heat'};
+const profile={'climate.gas':heat,'climate.room':heat};
+const metadata={gas_entity:'climate.gas',electric_entities:['climate.room']};
+// Shadow diagnostics with no assumptions must never turn gas into a room chip.
+s=summary('missing',{electric_schedule_profile:profile,profile_metadata:metadata});
+assert.strictEqual(JSON.stringify(s.rooms),JSON.stringify(['room']));
+// Authoritative adapter scope survives incomplete/error model diagnostics.
+s=summary('total_cost_missing_calibration',{profiles:{electric:profile}}, {profile_metadata:metadata});
+assert.strictEqual(JSON.stringify(s.rooms),JSON.stringify(['room']));
+// Old/partial payload with no reliable identities: omit chips, do not guess.
+s=summary('fallback',{profiles:{electric:profile}});
+assert.strictEqual(s.rooms.length,0);
+console.log('3 shadow/fallback gas-exclusion assertions passed');

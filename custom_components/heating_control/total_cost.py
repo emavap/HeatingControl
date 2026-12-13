@@ -2,6 +2,7 @@
 from copy import deepcopy
 from math import isfinite
 import re
+from .safety_policy import LIMITS, safety_limits
 
 
 def number(v):
@@ -22,10 +23,11 @@ def validate(raw):
     allowed = {'mode', 'gas_entity', 'electric_entities', 'heat_loss_w_per_k',
                'gas_frost_thermal_kw', 'rebound_electric_kw', 'rebound_gas_thermal_kw', 'cop_uncertainty',
                'gas_efficiency_uncertainty', 'relative_margin', 'absolute_margin_eur_h', 'evidence_at',
-               'max_age_seconds', 'partial_coverage_accepted', 'basis', 'power_sensors'}
+               'max_age_seconds', 'partial_coverage_accepted', 'basis', 'power_sensors'} | set(LIMITS)
     if set(raw) - allowed:
         raise ValueError('unknown_model_field')
     r = deepcopy(raw)
+    r.update(safety_limits(r, strict=True))
     if r.get('mode', 'off') not in ('off', 'active'):
         raise ValueError('invalid_mode')
     for key in ('gas_entity',):
@@ -95,6 +97,7 @@ def evaluate(raw, actual, gas_profile, costs, outdoor, now, *, anyone_home):
     rooms = c.get('electric_entities',[])
     members = set(rooms + ([gas] if gas else []))
     result['assumptions'] = c
+    result['profile_metadata'] = {'gas_entity': gas, 'electric_entities': rooms}
     if rooms:
         electric_price=costs.get(rooms[0],{})
         if electric_price.get('status') == 'estimate' and number(electric_price.get('price')):

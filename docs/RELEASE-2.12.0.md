@@ -21,10 +21,16 @@ HACS artifact: normal GitHub source tag v2.12.0 containing custom_components/
 heating_control (including frontend/total-cost-card.js), manifest version 2.12.0.
 Do not publish/deploy until parent-owned independent review and release checks pass.
 
-Verification at local handoff: 477 tests passed; 11 isolated real-HA staging cases
+Verification after review fixes: 487 tests passed; 11 isolated real-HA staging cases
 passed (including active total-cost tariff reversal, frost, persisted restart and
 stale-tariff gas fallback); frontend numeric/reason assertions passed; compile and
 diff checks clean. Supported real options-manager persistence tested with incomplete
 active configuration and disabled/unknown/schedule settings preserved. Browser
-rendering is not yet verified. Both independent Pi review attempts timed out without
-findings (120s/300s), so independent review remains a parent-owned release gate.
+rendering is not yet verified. Main reported independent GPT qualified code go,
+requiring configurable safety limits and gas-exclusion room-chip fixes; both are
+implemented/tested. Safety defaults remain 5 °C / 7200 seconds, and configured
+limits can only strengthen protection (5–20 °C / 60–7200 seconds). Supported
+options-manager persistence and incomplete/fallback room-chip cases are covered.
+Main owns acceptance/publication/HACS verification; commissioning is still a
+separate blocker to meaningful numeric switching. Uncommissioned gas fallback
+is not presented as the requested functioning optimizer.

@@ -291,6 +291,7 @@ async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabl
                         'mode':'active' if enabled else 'off',
                         'gas_entity':GAS, 'electric_entities':[HP],
                         'heat_loss_w_per_k':{},
+                        'cold_gas_guard_c':6, 'weather_max_age_seconds':3600,
                     })
                 r = await opts.async_configure(fid, {**fields, 'house18_economic_control': enabled})
                 r = await opts.async_configure(fid, defaults(r))
@@ -306,6 +307,8 @@ async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabl
                 if with_total_model:
                     assert saved['schedule_total_cost']['mode'] == ('active' if enabled else 'off')
                     assert saved['schedule_total_cost']['heat_loss_w_per_k'] == {}
+                    assert saved['schedule_total_cost']['cold_gas_guard_c'] == 6
+                    assert saved['schedule_total_cost']['weather_max_age_seconds'] == 3600
                     assert 'schedule_total_cost_json' not in saved
                 for key in ('disabled_devices', 'unknown_future_option', 'price_gate_coverage',
                             'house18_min_dwell_seconds', 'schedules', 'device_off_temperatures',

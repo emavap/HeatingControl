@@ -427,7 +427,7 @@ async def _async_setup_frontend(hass: HomeAssistant) -> None:
             hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=20261207-graph6"
         )
         frontend.add_extra_js_url(
-            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=20261213-total1"
+            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=20261213-total2"
         )
     except Exception:  # pylint: disable=broad-except
         hass.data.pop(FRONTEND_REGISTERED_KEY, None)
@@ -449,7 +449,7 @@ def _teardown_frontend(hass: HomeAssistant) -> None:
         hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=20261207-graph6"
     )
     frontend.remove_extra_js_url(
-        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=20261213-total1"
+        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=20261213-total2"
     )
 
 

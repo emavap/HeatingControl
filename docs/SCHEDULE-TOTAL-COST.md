@@ -33,6 +33,8 @@ Incomplete but structurally valid active models are allowed and safely select ga
 | max_age_seconds | 60–2678400; default 604800 (7 days) |
 | basis | nonempty provenance/assumptions string, max 2000 characters |
 | partial_coverage_accepted | must be true before electric can win |
+| cold_gas_guard_c | active-mode gas-only guard below this outdoor temperature; default 5 °C, allowed 5–20 °C (cannot weaken existing protection) |
+| weather_max_age_seconds | active-mode outdoor-report maximum age; default 7200 seconds, allowed 60–7200 (cannot accept older weather than before) |
 | cop_uncertainty | fractional COP uncertainty 0–0.75; default 0.25 |
 | gas_efficiency_uncertainty | fractional delivered HHV efficiency uncertainty 0–0.5; default 0.10; upper efficiency capped at 1 |
 | relative_margin | 0–1; default 0.10 |
@@ -42,7 +44,10 @@ Incomplete but structurally valid active models are allowed and safely select ga
 Per-device heat source, COP/efficiency, price entities, all-in price scope and
 freshness remain in existing supported device-economics/tariff forms. The new
 model requires comparable variable_all_in scopes. It inherits the existing
-weather freshness gate. Rebound bounds represent the full repeating heating cycle
+weather freshness gate. The safety keys above are validated/persisted in the same
+options JSON; invalid runtime values revert to unchanged safe defaults. mode=off
+restores original 5 °C / 7200-second limits. Effective safety_limits appear in
+control diagnostics. Rebound bounds represent the full repeating heating cycle
 (including later recovery), normalized per hour; explicit [0,0] is a commissioning
 claim requiring evidence, NOT a default. Calibrate gas W/K for the gas-supplied
 portion when resistance supplements the gas alternative to avoid double counting.
@@ -95,7 +100,10 @@ Main view: actual controlling source/reason badge, gas/electric cost bounds with
 comparison bars, potential savings EUR/h and %, current electricity vs threshold,
 scheduled-device chips. Missing numbers are —. Expand Decision details for model
 gaps/provenance or tap diagnostics; cost-details subview retains the older forecast.
-No raw model JSON or repeated caveats in the main view.
+No raw model JSON or repeated caveats in the main view. Room chips use the
+adapter/profile electric-device whitelist and explicit gas identity, independent
+of assumptions/calibration availability; missing identity metadata suppresses
+chips instead of guessing that gas is a room.
 
 Local candidate only. Main owns publication/HACS update, supported options flow,
 backup/rollback, reload/restart and live verification. Do not copy component files

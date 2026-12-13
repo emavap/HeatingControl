@@ -209,3 +209,57 @@ async def test_active_cold_manual_stale_and_dwell_safety(runtime):
     c.hass.states.get('sensor.weather').state='4'
     await cycle(runtime)
     assert c._economic_diagnostics['house18']['reason']=='very_cold_gas_guard'
+
+
+@pytest.mark.parametrize('key,bad', [
+    ('cold_gas_guard_c',4.99), ('cold_gas_guard_c',20.01),
+    ('weather_max_age_seconds',7201), ('weather_max_age_seconds',59),
+    ('cold_gas_guard_c',True), ('weather_max_age_seconds',float('nan'))])
+def test_safety_limits_cannot_be_weakened_or_invalid(key,bad):
+    c=config();c[key]=bad
+    with pytest.raises(ValueError): validate(c)
+
+
+def test_safety_defaults_and_runtime_invalid_fallback():
+    from custom_components.heating_control.safety_policy import safety_limits
+    c=validate(config())
+    assert c['cold_gas_guard_c']==5
+    assert c['weather_max_age_seconds']==7200
+    assert safety_limits({'cold_gas_guard_c':-10,'weather_max_age_seconds':999999}) == {
+        'cold_gas_guard_c':5,'weather_max_age_seconds':7200}
+
+
+@pytest.mark.asyncio
+async def test_stricter_configured_cold_guard_applies_and_reports(runtime):
+    c,_,now=runtime
+    c.config_entry.data['disabled_devices']=[LIVE_B]
+    m=runtime_model(now['t']);m['cold_gas_guard_c']=10
+    c.config_entry.data['schedule_total_cost']=m
+    await cycle(runtime)
+    diagnostic=c._economic_diagnostics['house18']
+    assert diagnostic['reason']=='very_cold_gas_guard'
+    assert diagnostic['safety_limits']['cold_gas_guard_c']==10
+    assert diagnostic['profile_metadata']['gas_entity']==GAS
+    assert GAS not in diagnostic['profile_metadata']['electric_entities']
+
+
+@pytest.mark.asyncio
+async def test_stricter_configured_weather_age_applies(runtime):
+    c,_,now=runtime
+    c.config_entry.data['disabled_devices']=[LIVE_B]
+    m=runtime_model(now['t']);m['weather_max_age_seconds']=60
+    c.config_entry.data['schedule_total_cost']=m
+    c.hass.states.get('sensor.weather').last_updated=datetime.fromtimestamp(now['t']-61,timezone.utc)
+    await cycle(runtime)
+    assert c._economic_diagnostics['house18']['reason']=='weather_not_fresh_gas_safety'
+
+
+@pytest.mark.asyncio
+async def test_off_restores_unchanged_safety_defaults(runtime):
+    c,_,_=runtime
+    c.config_entry.data['schedule_total_cost']={'mode':'off','cold_gas_guard_c':15,
+                                               'weather_max_age_seconds':60}
+    await cycle(runtime)
+    h=c._economic_diagnostics['house18']
+    assert h['reason']=='gas_near_tie_or_cheaper'
+    assert h['safety_limits']=={'cold_gas_guard_c':5,'weather_max_age_seconds':7200}

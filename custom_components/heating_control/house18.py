@@ -6,6 +6,7 @@ schedules, including existing gas frost behavior, as explicitly commissioned.
 from datetime import datetime, timezone
 from math import isfinite
 from .device_economics import device_costs
+from .safety_policy import safety_limits
 from .price_gate import _gas_low_bound, _conservative_electric_cost, _clearly_cheaper
 
 GAS = 'climate.thermostat_hc1'
@@ -46,6 +47,9 @@ def select(config, states, actual, cold, outdoor_temp, now, saved, total_cost=No
     fallback bypass economic dwell. Invalid policy numbers fail closed to defaults.
     """
     st = validate_state(saved, now)
+    raw_limits = config.get('schedule_total_cost')
+    limits = safety_limits(raw_limits if isinstance(raw_limits, dict) and
+                           raw_limits.get('mode') == 'active' else {})
     current = st.get('source')
     def safe_gas(reason):
         # Called only after gas availability/type/management gates. Staleness
@@ -66,7 +70,7 @@ def select(config, states, actual, cold, outdoor_temp, now, saved, total_cost=No
         return 'legacy', 'gas_type_unconfigured_keep_actual', {}
     if not gas_ok:
         return 'legacy', 'gas_unavailable_or_disabled_keep_actual', {}
-    if finite(outdoor_temp) and outdoor_temp < 5:
+    if finite(outdoor_temp) and outdoor_temp < limits['cold_gas_guard_c']:
         return 'gas', 'very_cold_gas_guard', {'source': 'gas', 'since': st.get('since', now) if current == 'gas' else now}
     candidates = [e for e, d in actual.items() if e in ROOMS.values()
                   and e not in disabled and d.should_be_active and d.hvac_mode == 'heat']
@@ -79,7 +83,7 @@ def select(config, states, actual, cold, outdoor_temp, now, saved, total_cost=No
     except (AttributeError, TypeError, ValueError, OverflowError):
         age = None
     if (not finite(outdoor_temp) or not available(states, config.get('outdoor_temp_sensor'))
-            or age is None or not 0 <= age <= 7200):
+            or age is None or not 0 <= age <= limits['weather_max_age_seconds']):
         return safe_gas('weather_not_fresh_gas_safety')
     # No independently scheduled electric demand: use gas schedules; no invented room-on.
     if total_cost is not None and total_cost.get('mode') == 'active':

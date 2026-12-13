@@ -56,6 +56,7 @@ def shadow_cost(actual, cold, costs, *, anyone_home, outdoor_temp):
         missing.append('fresh_comparable_all_in_tariffs_and_device_models')
     return {
         'mode': 'shadow_only', 'dispatch_policy': 'existing_house18_policy',
+        'profile_metadata': {'gas_entity': GAS, 'electric_entities': list(ROOMS.values())},
         'reason': 'schedule_conditioned_load_calibration_missing',
         'anyone_home': anyone_home, 'outdoor_temp': outdoor_temp,
         'gas_schedule_profile': profile(cold), 'electric_schedule_profile': profile(actual),

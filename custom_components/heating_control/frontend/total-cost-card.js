@@ -21,8 +21,10 @@
       else if (reason.includes("no_electric")) badge="no room demand";
       else if (reason.includes("safety") || reason.includes("fallback")) badge="safety";
       const members = m.profiles?.electric || m.electric_schedule_profile || {};
-      const rooms = Object.entries(members).filter(([e,d]) => e !== m.assumptions?.gas_entity &&
-        d.should_be_active && d.hvac_mode === "heat").map(([e]) =>
+      const metadata = control.profile_metadata || m.profile_metadata || m.assumptions || {};
+      const electricEntities = new Set(metadata.electric_entities || []);
+      const rooms = Object.entries(members).filter(([e,d]) => electricEntities.has(e) &&
+        e !== metadata.gas_entity && d.should_be_active && d.hvac_mode === "heat").map(([e]) =>
           hass.states[e]?.attributes?.friendly_name || e.replace("climate.",""));
       return { source:control.selected_source || "—", badge, mode:m.mode || "off",
         gas:range(m.gas_total_eur_h), electric:range(m.electric_total_eur_h),
