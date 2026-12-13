@@ -72,6 +72,7 @@ WS_REGISTERED_KEY = f"{DOMAIN}_ws_registered"
 FRONTEND_STATIC_PATH = f"/{DOMAIN}-frontend"
 FRONTEND_STRATEGY_SCRIPT = "dashboard-strategy.js"
 FRONTEND_OUTLOOK_SCRIPT = "outlook-card.js"
+FRONTEND_TOTAL_COST_SCRIPT = "total-cost-card.js"
 
 SET_SCHEDULE_SCHEMA = vol.Schema(
     {
@@ -425,6 +426,9 @@ async def _async_setup_frontend(hass: HomeAssistant) -> None:
         frontend.add_extra_js_url(
             hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=20261207-graph6"
         )
+        frontend.add_extra_js_url(
+            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=20261213-total1"
+        )
     except Exception:  # pylint: disable=broad-except
         hass.data.pop(FRONTEND_REGISTERED_KEY, None)
         raise
@@ -443,6 +447,9 @@ def _teardown_frontend(hass: HomeAssistant) -> None:
         )
     frontend.remove_extra_js_url(
         hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=20261207-graph6"
+    )
+    frontend.remove_extra_js_url(
+        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=20261213-total1"
     )
 
 

@@ -419,6 +419,8 @@ async def test_empty_option_lists_override_data() -> None:
 
     # Should have at least header and status grid
     assert len(cards) >= 2
+    assert any(card["type"] == "custom:heating-control-total-cost-card" for card in cards)
+    assert any(view.get("path") == "cost-details" for view in result["views"])
 
     # First card is header markdown
     assert cards[0]["type"] == "markdown"

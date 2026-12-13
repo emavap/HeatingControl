@@ -1,6 +1,8 @@
 """Shared, staged economics add/edit flow; no control side effects."""
 
+import json
 import voluptuous as vol
+from .total_cost import validate as validate_total_cost
 from .gas_conversion import GasConversion
 from .economic_dispatch import MODES, BANDS, validate_zones
 from homeassistant.helpers import selector
@@ -16,13 +18,26 @@ from .device_economics import (
 class EconomicsFlowMixin:
     async def async_step_economic_prices(self, user_input=None):
         errors = {}
+        model = None
         if user_input is not None:
+            if 'schedule_total_cost_json' in user_input:
+                try:
+                    model = validate_total_cost(json.loads(user_input['schedule_total_cost_json']))
+                    if model.get('mode') == 'active' and not user_input.get(
+                            'house18_economic_control', self._global_settings.get('house18_economic_control', False)):
+                        raise ValueError('requires_commissioned_adapter')
+                except (ValueError,TypeError):
+                    errors['base'] = 'invalid_economics'
+
             if user_input.get('source_selection_mode', 'legacy_temperature') not in MODES:
                 errors['base'] = 'invalid_economics'
         if user_input is not None and not errors:
             self._global_settings.update(
-                {k: v for k, v in user_input.items() if not k.startswith("policy_")}
+                {k: v for k, v in user_input.items() if not k.startswith("policy_")
+                 and k != "schedule_total_cost_json"}
             )
+            if model is not None:
+                self._global_settings['schedule_total_cost'] = model
             if self._global_settings.get('house18_economic_control') is True:
                 # No false pair declaration is needed for this commissioned policy.
                 self._global_settings['source_selection_mode'] = 'legacy_temperature'
@@ -50,6 +65,9 @@ class EconomicsFlowMixin:
             self._global_settings["price_policies"] = policies
             return await self.async_step_gas_conversion()
         fields = {
+            vol.Optional('schedule_total_cost_json', description={'suggested_value': json.dumps(
+                self._global_settings.get('schedule_total_cost', {'mode':'off'}), indent=2)}):
+                selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
             vol.Required('house18_economic_control',
                          default=self._global_settings.get('house18_economic_control', False)):
                 selector.BooleanSelector(),

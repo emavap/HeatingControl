@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -391,9 +391,34 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 snapshot.diagnostics.auto_heating_enabled, 'very_cold')
             cold = self._finalize_device_decisions(config, builders, scheduled, snapshot.diagnostics.now_time)
             actual = snapshot.device_decisions
+            total_model = config.get('schedule_total_cost', {})
+            total_proposal = None
+            if isinstance(total_model, dict) and total_model.get('mode') == 'active':
+                from .total_cost import evaluate as evaluate_total_cost
+                try:
+                    total_proposal = evaluate_total_cost(
+                        total_model, actual, cold, device_costs(
+                            config, self.hass.states, datetime.fromtimestamp(now, timezone.utc)),
+                        snapshot.diagnostics.outdoor_temp, now, anyone_home=snapshot.anyone_home)
+                    total_proposal['observed_power_sensors'] = {
+                        entity: {'sensor': sensor, 'state': getattr(self.hass.states.get(sensor), 'state', None),
+                                 'role': 'observation_only_not_counterfactual_load'}
+                        for entity, sensor in total_model.get('power_sensors', {}).items()}
+                    # Commissioned adapter must not broaden the House18 writer scope.
+                    model_members = set(total_model.get('electric_entities', [])) | {total_model.get('gas_entity')}
+                    requested = {e for table in (actual, cold) for e,d in table.items()
+                                 if e in HOUSE18_MEMBERS and d.should_be_active and d.hvac_mode == 'heat'}
+                    if (total_model.get('gas_entity') != HOUSE18_GAS or
+                            not model_members <= HOUSE18_MEMBERS or not requested <= model_members):
+                        total_proposal.update(reason='total_cost_scope_invalid', selected_source='gas',
+                                              missing=['complete_commissioned_scope'])
+                except Exception:
+                    _LOGGER.exception('Active total cost model failed; gas safety fallback')
+                    total_proposal = {'mode':'active', 'selected_source':'gas',
+                                      'reason':'total_cost_error', 'missing':['model_error']}
             source, reason, next_state = select_house18(
                 config, self.hass.states, actual, cold, snapshot.diagnostics.outdoor_temp,
-                now, self._house18_state)
+                now, self._house18_state, total_proposal)
             held = {e: until for e, until in manual.items() if e in HOUSE18_MEMBERS}
             if held:
                 reason = 'confirmed_manual_hold'
@@ -435,7 +460,19 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 if entity == HOUSE18_GAS and decision.hvac_mode == 'off' and frost is not None:
                     record.update(hvac_mode='heat', target_temp=frost, off_semantics='frost_setpoint')
                 return record
+            from .schedule_cost import shadow_cost
+            try:
+                total_cost = shadow_cost(
+                    actual, cold, device_costs(config, self.hass.states,
+                        datetime.fromtimestamp(now, timezone.utc)),
+                    anyone_home=snapshot.anyone_home,
+                    outdoor_temp=snapshot.diagnostics.outdoor_temp)
+            except Exception:  # Shadow failures must never interrupt commissioned control.
+                _LOGGER.exception('House18 shadow total-cost diagnostics failed')
+                total_cost = {'mode': 'shadow_only', 'reason': 'shadow_diagnostics_error',
+                              'dispatch_policy': 'existing_house18_policy'}
             self._economic_diagnostics['house18'] = {
+                'schedule_total_cost': total_proposal if total_proposal is not None else total_cost,
                 'selected_source': source, 'reason': reason,
                 'actual_outdoor_band': snapshot.diagnostics.outdoor_temp_state,
                 'schedule_band': 'very_cold' if source == 'gas' else 'actual',

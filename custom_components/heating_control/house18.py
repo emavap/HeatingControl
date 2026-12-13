@@ -39,7 +39,7 @@ def available(states, entity):
     return s is not None and s.state not in ('unknown', 'unavailable')
 
 
-def select(config, states, actual, cold, outdoor_temp, now, saved):
+def select(config, states, actual, cold, outdoor_temp, now, saved, total_cost=None):
     """Return source, reason, persisted selection state. No service calls.
 
     Defaults: 30min dwell + 5min savings confirmation; hard cold/unavailable
@@ -82,7 +82,16 @@ def select(config, states, actual, cold, outdoor_temp, now, saved):
             or age is None or not 0 <= age <= 7200):
         return safe_gas('weather_not_fresh_gas_safety')
     # No independently scheduled electric demand: use gas schedules; no invented room-on.
-    if not candidates:
+    if total_cost is not None and total_cost.get('mode') == 'active':
+        if total_cost.get('missing') or total_cost.get('reason') in (
+                'total_cost_invalid_configuration', 'total_cost_error', 'total_cost_scope_invalid'):
+            return safe_gas(total_cost['reason'])
+        if any(not available(states, e) for e in candidates):
+            return safe_gas('electric_unavailable_gas_fallback')
+        desired, reason = total_cost['selected_source'], total_cost['reason']
+        if not candidates:
+            desired, reason = 'gas', 'no_electric_heat_demand'
+    elif not candidates:
         desired, reason = 'gas', 'no_electric_heat_demand'
     elif any(not available(states, e) for e in candidates):
         return 'gas', 'electric_unavailable_gas_fallback', {'source': 'gas', 'since': now}

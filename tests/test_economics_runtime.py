@@ -245,7 +245,8 @@ async def test_real_flow_no_gas_or_hp_keeps_existing_zones_and_new_zone_can_be_s
 
 
 @pytest.mark.asyncio
-async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabled():
+@pytest.mark.parametrize('with_total_model', [False, True])
+async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabled(with_total_model):
     """No raw storage edits: actual HA flow manager saves and disables the toggle."""
     with tempfile.TemporaryDirectory(prefix='heating-ha-options-') as directory:
         hass = await make_hass(directory)
@@ -285,6 +286,12 @@ async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabl
                 assert fields['house18_economic_control'] is (not enabled)
                 if enabled:
                     fields.update(source_selection_mode='economic', source_selection_price_gate=True)
+                if with_total_model:
+                    fields['schedule_total_cost_json'] = json.dumps({
+                        'mode':'active' if enabled else 'off',
+                        'gas_entity':GAS, 'electric_entities':[HP],
+                        'heat_loss_w_per_k':{},
+                    })
                 r = await opts.async_configure(fid, {**fields, 'house18_economic_control': enabled})
                 r = await opts.async_configure(fid, defaults(r))
                 r = await opts.async_configure(fid, defaults(r))
@@ -296,6 +303,10 @@ async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabl
                 assert r['type'] == 'create_entry'
                 saved = entry.options
                 assert saved['house18_economic_control'] is enabled
+                if with_total_model:
+                    assert saved['schedule_total_cost']['mode'] == ('active' if enabled else 'off')
+                    assert saved['schedule_total_cost']['heat_loss_w_per_k'] == {}
+                    assert 'schedule_total_cost_json' not in saved
                 for key in ('disabled_devices', 'unknown_future_option', 'price_gate_coverage',
                             'house18_min_dwell_seconds', 'schedules', 'device_off_temperatures',
                             'device_trackers', 'climate_devices', 'device_economics'):

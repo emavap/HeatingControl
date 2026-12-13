@@ -320,7 +320,8 @@ async def test_unload_retires_old_verifier_before_new_owner(hass,isolate):
 
 
 @pytest.mark.asyncio
-async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate):
+@pytest.mark.parametrize('use_total_model', [False, True])
+async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate, use_total_model):
     """Fixed production IDs, simulated devices only; no live HA/network access."""
     from custom_components.heating_control.house18 import GAS, ROOMS
     gas, living, wing = GAS, ROOMS['living'], 'climate.independent_house16'
@@ -363,6 +364,16 @@ async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate):
         'price_policies': {'sensor.gas_price': {'mode': 'fixed_declared'},
                            'sensor.elec': {'mode': 'interval_dynamic', 'max_age_seconds': 7200}},
     }
+    if use_total_model:
+        data['schedule_total_cost'] = {
+            'mode':'active', 'gas_entity':gas, 'electric_entities':[living],
+            'heat_loss_w_per_k':{gas:[200,200], living:[100,100]},
+            'gas_frost_thermal_kw':[0,.01],
+            'rebound_electric_kw':{'gas':[0,0], 'electric':[0,0]},
+            'rebound_gas_thermal_kw':{'gas':[0,0], 'electric':[0,0]},
+            'partial_coverage_accepted':True, 'basis':'SYNTHETIC ISOLATED TEST ONLY',
+            'evidence_at':isolate['t']-1,
+        }
     entry = MockConfigEntry(domain=DOMAIN, version=2, minor_version=4, data=data)
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
@@ -377,6 +388,10 @@ async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate):
     selected = diag['source_selection']['house18']
     assert selected['selected_source'] == 'gas'
     assert selected['desired'][gas]['target_temp'] == 19
+    if use_total_model:
+        assert selected['schedule_total_cost']['mode'] == 'active'
+        assert selected['reason'] == 'total_gas_uncertainty_or_near_tie'
+        assert selected['schedule_total_cost']['gas_total_eur_h'] is not None
     calls.clear()
     hass.states.async_set('sensor.elec', '.01', attrs)
     await refresh(hass, entry, isolate, advance=1)
@@ -407,7 +422,8 @@ async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate):
     coordinator = hass.data[DOMAIN][entry.entry_id]
     selected = coordinator.data.diagnostics.source_selection['house18']
     assert selected['selected_source'] == 'gas'
-    assert selected['reason'] == 'electric_price_or_scope_unavailable_gas_safety'
+    assert selected['reason'] == ('total_cost_missing_calibration' if use_total_model
+                                  else 'electric_price_or_scope_unavailable_gas_safety')
     assert hass.states.get(gas).attributes['temperature'] == 19
     await refresh(hass, entry, isolate, advance=1)
     assert hass.states.get(living).state == 'off'

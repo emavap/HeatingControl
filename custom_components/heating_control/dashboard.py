@@ -140,7 +140,8 @@ class HeatingControlDashboardStrategy(Strategy):
             )
 
             # Informational gas-vs-electric outlook (live card; reads the sensor, no actuation)
-            cards.append(self._build_outlook_section())
+            cards.append({"type": "custom:heating-control-total-cost-card",
+                          "entity": ENTITY_DECISION_DIAGNOSTICS})
 
             # Climate controls section
             climate_cards = self._build_climate_grid(climate_entities)
@@ -176,7 +177,10 @@ class HeatingControlDashboardStrategy(Strategy):
                                 "cards": cards,
                             }
                         ],
-                    }
+                    },
+                    {"title": "Cost details", "path": "cost-details", "subview": True,
+                     "cards": [self._build_outlook_section(),
+                               {"type":"entities", "entities":[ENTITY_DECISION_DIAGNOSTICS]}]},
                 ],
             }
         except Exception as err:
