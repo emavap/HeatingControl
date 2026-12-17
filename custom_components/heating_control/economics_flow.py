@@ -16,6 +16,10 @@ from .device_economics import (
 )
 
 
+from .safety_policy import (OUTDOOR_MAX_AGE_DEFAULT_MIN, OUTDOOR_MAX_AGE_KEY,
+    OUTDOOR_MAX_AGE_MAX_MIN, OUTDOOR_MAX_AGE_MIN_MIN, valid_outdoor_max_age_minutes)
+
+
 class EconomicsFlowMixin:
     async def async_step_economic_prices(self, user_input=None):
         errors = {}
@@ -39,6 +43,13 @@ class EconomicsFlowMixin:
                 except (ValueError,TypeError):
                     errors['base'] = 'invalid_economics'
 
+            if OUTDOOR_MAX_AGE_KEY in user_input:
+                value = user_input[OUTDOOR_MAX_AGE_KEY]
+                if isinstance(value, float) and value.is_integer():
+                    value = int(value)
+                    user_input = {**user_input, OUTDOOR_MAX_AGE_KEY: value}
+                if not valid_outdoor_max_age_minutes(value):
+                    errors[OUTDOOR_MAX_AGE_KEY] = 'invalid_outdoor_max_age'
             if user_input.get('source_selection_mode', 'legacy_temperature') not in MODES:
                 errors['base'] = 'invalid_economics'
         if user_input is not None and not errors:
@@ -86,6 +97,14 @@ class EconomicsFlowMixin:
             vol.Required('house18_economic_control',
                          default=self._global_settings.get('house18_economic_control', False)):
                 selector.BooleanSelector(),
+            vol.Required(OUTDOOR_MAX_AGE_KEY, default=self._global_settings.get(
+                    OUTDOOR_MAX_AGE_KEY, OUTDOOR_MAX_AGE_DEFAULT_MIN)
+                    if valid_outdoor_max_age_minutes(self._global_settings.get(
+                        OUTDOOR_MAX_AGE_KEY, OUTDOOR_MAX_AGE_DEFAULT_MIN))
+                    else OUTDOOR_MAX_AGE_DEFAULT_MIN):
+                selector.NumberSelector(selector.NumberSelectorConfig(
+                    min=OUTDOOR_MAX_AGE_MIN_MIN, max=OUTDOOR_MAX_AGE_MAX_MIN, step=1,
+                    mode='box', unit_of_measurement='min')),
             vol.Required('source_selection_mode', default=self._global_settings.get('source_selection_mode', 'legacy_temperature')):
                 selector.SelectSelector(selector.SelectSelectorConfig(options=list(MODES))),
             vol.Required(

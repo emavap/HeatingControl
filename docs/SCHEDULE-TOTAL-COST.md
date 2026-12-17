@@ -44,7 +44,7 @@ Incomplete but structurally valid active models are allowed and safely select ga
 | basis | nonempty provenance/assumptions string, max 2000 characters |
 | partial_coverage_accepted | must be true before electric can win |
 | cold_gas_guard_c | active-mode gas-only guard below this outdoor temperature; default 5 °C, allowed 5–20 °C (cannot weaken existing protection) |
-| weather_max_age_seconds | active-mode outdoor-report maximum age; default 7200 seconds, allowed 60–7200 (cannot accept older weather than before) |
+| weather_max_age_seconds | active-mode outdoor-report maximum age; default 7200 seconds, allowed 60–7200. Since 2.12.1 it can only shorten the dedicated `outdoor_temp_max_age_minutes` option (see RELEASE-2.12.1.md) |
 | cop_uncertainty | fractional COP uncertainty 0–0.75; default 0.25 |
 | gas_efficiency_uncertainty | fractional delivered HHV efficiency uncertainty 0–0.5; default 0.10; upper efficiency capped at 1 |
 | relative_margin | 0–1; default 0.10 |

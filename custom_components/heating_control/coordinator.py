@@ -17,7 +17,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .house_arbiter import arbitrate, validated_state
 from .device_economics import device_costs
-from .safety_policy import safety_limits
+from .safety_policy import outdoor_max_age_seconds, safety_limits
 from .price_gate import apply_price_gate
 from .house18 import (GAS as HOUSE18_GAS, MEMBERS as HOUSE18_MEMBERS,
                       select as select_house18, validate_state as validate_house18_state)
@@ -496,6 +496,9 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                                      'electric_entities': sorted(HOUSE18_MEMBERS - {HOUSE18_GAS})},
                 'safety_limits': safety_limits(total_model if isinstance(total_model, dict) and
                                                total_model.get('mode') == 'active' else {}),
+                'outdoor_max_age_seconds': outdoor_max_age_seconds(
+                    self.config, total_model if isinstance(total_model, dict) and
+                    total_model.get('mode') == 'active' else {}),
                 'selected_source': source, 'reason': reason,
                 'actual_outdoor_band': snapshot.diagnostics.outdoor_temp_state,
                 'schedule_band': 'very_cold' if source == 'gas' else 'actual',

@@ -6,7 +6,7 @@ schedules, including existing gas frost behavior, as explicitly commissioned.
 from datetime import datetime, timezone
 from math import isfinite
 from .device_economics import device_costs
-from .safety_policy import safety_limits
+from .safety_policy import outdoor_max_age_seconds, safety_limits
 from .price_gate import _gas_low_bound, _conservative_electric_cost, _clearly_cheaper
 
 GAS = 'climate.thermostat_hc1'
@@ -48,8 +48,10 @@ def select(config, states, actual, cold, outdoor_temp, now, saved, total_cost=No
     """
     st = validate_state(saved, now)
     raw_limits = config.get('schedule_total_cost')
-    limits = safety_limits(raw_limits if isinstance(raw_limits, dict) and
-                           raw_limits.get('mode') == 'active' else {})
+    active_limits = (raw_limits if isinstance(raw_limits, dict) and
+                     raw_limits.get('mode') == 'active' else {})
+    limits = safety_limits(active_limits)
+    weather_max_age = outdoor_max_age_seconds(config, active_limits)
     current = st.get('source')
     def safe_gas(reason):
         # Called only after gas availability/type/management gates. Staleness
@@ -83,7 +85,7 @@ def select(config, states, actual, cold, outdoor_temp, now, saved, total_cost=No
     except (AttributeError, TypeError, ValueError, OverflowError):
         age = None
     if (not finite(outdoor_temp) or not available(states, config.get('outdoor_temp_sensor'))
-            or age is None or not 0 <= age <= limits['weather_max_age_seconds']):
+            or age is None or not 0 <= age <= weather_max_age):
         return safe_gas('weather_not_fresh_gas_safety')
     # No independently scheduled electric demand: use gas schedules; no invented room-on.
     if relative is not None and relative.get('mode') == 'active':

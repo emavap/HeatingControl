@@ -522,3 +522,61 @@ async def test_house18_relative_heat_ratio_policy_persistence_and_service(hass, 
         await hass.services.async_call(
             DOMAIN, 'set_relative_heat_ratio',
             {'entry_id': entry.entry_id, 'allowed_ratios': [0.5, 0.9, 0.8]}, blocking=True)
+
+
+async def test_house18_outdoor_max_age_option_default_update_reload_restart(hass, hass_storage, isolate):
+    """Dedicated outdoor freshness option: default 2 h, options update to 4 h survives reload/restart."""
+    from custom_components.heating_control.house18 import GAS, ROOMS
+    gas, living = GAS, ROOMS['living']
+    for entity, target in ((gas, 10), (living, 19)):
+        hass.states.async_set(entity, 'heat', {'temperature': target, 'hvac_modes': ['heat', 'off']})
+    attrs = {'unit_of_measurement': 'EUR/kWh', 'scope': 'variable_all_in'}
+    hass.states.async_set('sensor.gas_price', '.126', attrs)
+    hass.states.async_set('sensor.elec', '.9', attrs)
+    hass.states.async_set('sensor.house18_weather', '9.4', {'unit_of_measurement': '°C'})
+
+    async def handler(call):
+        old = hass.states.get(call.data['entity_id'])
+        state, attributes = old.state, dict(old.attributes)
+        if 'hvac_mode' in call.data: state = call.data['hvac_mode']
+        if 'temperature' in call.data: attributes['temperature'] = call.data['temperature']
+        hass.states.async_set(call.data['entity_id'], state, attributes)
+    for service in ('set_hvac_mode', 'set_temperature', 'set_fan_mode'):
+        hass.services.async_register('climate', service, handler)
+    sched = lambda id, entity, band, t: {
+        'id': id, 'name': id, 'enabled': True, 'start_time': '00:00', 'end_time': '00:00',
+        'device_entities': [entity], 'temperature': t, 'hvac_mode': 'heat', 'fan_mode': None,
+        'only_when_home': False, 'temp_condition': band}
+    data = {
+        'house18_economic_control': True, 'source_selection_mode': 'legacy_temperature',
+        'climate_devices': [gas, living], 'automatic_heating_enabled': True,
+        'outdoor_temp_sensor': 'sensor.house18_weather', 'outdoor_temp_very_cold_threshold': 5,
+        'outdoor_temp_threshold': 18, 'outdoor_temp_cool_threshold': 25,
+        'device_off_temperatures': {gas: 10},
+        'schedules': [sched('gas_own', gas, 'very_cold', 19), sched('living_own', living, 'cold', 19)],
+        'device_economics': {gas: {'heat_source': 'gas', 'efficiency': .9},
+                             living: {'heat_source': 'heat_pump', 'cop': 3}},
+        'gas_price_entity': 'sensor.gas_price', 'electricity_price_entity': 'sensor.elec',
+        'price_policies': {'sensor.gas_price': {'mode': 'fixed_declared'},
+                           'sensor.elec': {'mode': 'interval_dynamic', 'max_age_seconds': 7200}},
+    }
+    entry = MockConfigEntry(domain=DOMAIN, version=2, minor_version=4, data=data)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await refresh(hass, entry, isolate, advance=1)
+    h18 = lambda: hass.data[DOMAIN][entry.entry_id].data.diagnostics.source_selection['house18']
+    assert h18()['outdoor_max_age_seconds'] == 7200
+    hass.config_entries.async_update_entry(entry, options={**data, 'outdoor_temp_max_age_minutes': 240})
+    await hass.async_block_till_done()
+    await refresh(hass, entry, isolate, advance=70)
+    assert entry.state.value == 'loaded'
+    assert h18()['outdoor_max_age_seconds'] == 14400
+    assert h18()['reason'] != 'weather_not_fresh_gas_safety'
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    await refresh(hass, entry, isolate, advance=1)
+    assert h18()['outdoor_max_age_seconds'] == 14400
+    assert entry.options['price_policies'] == data['price_policies']

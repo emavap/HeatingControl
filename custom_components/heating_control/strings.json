@@ -63,7 +63,11 @@
           "source_selection_price_gate": "Gas-default price gate (electric only when clearly cheaper than gas)",
           "house18_economic_control": "House18 economic schedules (gas uses existing very-cold comfort; partial electric coverage)",
           "schedule_total_cost_json": "Schedule total-cost model (validated JSON: off/active, explicit engineering load bounds)",
-          "relative_heat_ratio_json": "Relative heat-price ratio policy (validated JSON: off/active, zone groups and allowed ratios)"
+          "relative_heat_ratio_json": "Relative heat-price ratio policy (validated JSON: off/active, zone groups and allowed ratios)",
+          "outdoor_temp_max_age_minutes": "Outdoor temperature maximum age (minutes; 30–360, default 120 = 2 h)"
+        },
+        "data_description": {
+          "outdoor_temp_max_age_minutes": "House18 falls back to gas when the outdoor sensor has not reported for longer than this. Enter minutes: 240 = 4 h. Price, room and actuator freshness checks are unchanged."
         }
       },
       "device_economics": {
@@ -136,7 +140,8 @@
       "invalid_outdoor_temp_thresholds": "Thresholds must be ordered as very cold < heating < cooling",
       "invalid_economics": "Use a positive finite COP or an efficiency above 0 and at most 100%.",
       "invalid_gas_conversion": "Invalid gas conversion: values must be finite, within physical bounds, and a gauge/absolute pressure must give a plausible absolute pressure.",
-      "invalid_zone": "Zone rejected: {detail}"
+      "invalid_zone": "Zone rejected: {detail}",
+      "invalid_outdoor_max_age": "Enter whole minutes between 30 and 360 (6 h)."
     },
     "abort": {
       "already_configured": "Heating Control is already configured"
@@ -232,7 +237,11 @@
           "source_selection_price_gate": "Gas-default price gate (electric only when clearly cheaper than gas)",
           "house18_economic_control": "House18 economic schedules (gas uses existing very-cold comfort; partial electric coverage)",
           "schedule_total_cost_json": "Schedule total-cost model (validated JSON: off/active, explicit engineering load bounds)",
-          "relative_heat_ratio_json": "Relative heat-price ratio policy (validated JSON: off/active, zone groups and allowed ratios)"
+          "relative_heat_ratio_json": "Relative heat-price ratio policy (validated JSON: off/active, zone groups and allowed ratios)",
+          "outdoor_temp_max_age_minutes": "Outdoor temperature maximum age (minutes; 30–360, default 120 = 2 h)"
+        },
+        "data_description": {
+          "outdoor_temp_max_age_minutes": "House18 falls back to gas when the outdoor sensor has not reported for longer than this. Enter minutes: 240 = 4 h. Price, room and actuator freshness checks are unchanged."
         }
       },
       "device_economics": {
@@ -305,7 +314,8 @@
       "invalid_outdoor_temp_thresholds": "Thresholds must be ordered as very cold < heating < cooling",
       "invalid_economics": "Use a positive finite COP or an efficiency above 0 and at most 100%.",
       "invalid_gas_conversion": "Invalid gas conversion: values must be finite, within physical bounds, and a gauge/absolute pressure must give a plausible absolute pressure.",
-      "invalid_zone": "Zone rejected: {detail}"
+      "invalid_zone": "Zone rejected: {detail}",
+      "invalid_outdoor_max_age": "Enter whole minutes between 30 and 360 (6 h)."
     }
   }
 }
