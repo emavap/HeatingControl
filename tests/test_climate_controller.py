@@ -524,3 +524,20 @@ async def test_observed_state_verification_requests_diagnostics_refresh(
     await tasks.pop()
 
     assert refreshes == [True]
+
+
+@pytest.mark.asyncio
+async def test_late_convergence_clears_not_observed_issue(dummy_hass: DummyHass, no_sleep):
+    """A slow device that converges after the retry window no longer shows a sticky issue."""
+    tasks = capture_background_tasks(dummy_hass)
+    dummy_hass.states.set("climate.ac", DummyState("off", {"hvac_modes": ["off", "cool"], "fan_modes": ["auto", "high"]}))
+    controller = make_controller(dummy_hass)
+    await controller.async_apply([_decision("climate.ac", hvac_mode="cool", temp=20.0, fan="high")])
+    dummy_hass.states.set("climate.ac", DummyState("cool", {"temperature": 20.0, "fan_mode": "auto", "fan_modes": ["auto", "high"]}))
+    await tasks.pop()
+    await tasks.pop()
+    controller.clear_resolved_observation_issues()
+    assert controller.control_issues == ("climate.ac: command was not observed after retry",)
+    dummy_hass.states.set("climate.ac", DummyState("cool", {"temperature": 20.0, "fan_mode": "high", "fan_modes": ["auto", "high"]}))
+    controller.clear_resolved_observation_issues()
+    assert controller.control_issues == ()

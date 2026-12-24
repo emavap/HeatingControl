@@ -350,6 +350,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             self._control_issues = self._controller.control_issues
             self._unconfirmed_devices = self._controller.unconfirmed_devices
 
+        self._controller.clear_resolved_observation_issues()
+        self._control_issues = self._controller.control_issues
         await self._async_house_feedback(snapshot)
         self._update_previous_states(snapshot)
 

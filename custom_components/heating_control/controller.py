@@ -561,6 +561,33 @@ class ClimateController:
             self._record_control_issue(entity_id, f"unexpected control error: {err}")
             raise
 
+    def clear_resolved_observation_issues(self) -> None:
+        """Drop stale 'not observed' issues once the device reflects the last command.
+
+        Slow devices (e.g. eBUS bridges) can converge after the verification
+        window; the warning must not stay sticky after the setpoint matches.
+        """
+        for entity_id, issue in list(self._control_issues.items()):
+            if not issue.startswith("command was not observed"):
+                continue
+            if entity_id in self._unconfirmed_devices:
+                continue
+            expected = self._history.get(entity_id)
+            state = self._hass.states.get(entity_id)
+            if expected is None or state is None or state.state != expected.hvac_mode:
+                continue
+            if expected.temperature is not None:
+                try:
+                    if abs(float(state.attributes.get("temperature")) - expected.temperature) > self._temp_tolerance(state):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            if expected.fan is not None and state.attributes.get("fan_modes") and state.attributes.get("fan_mode") != expected.fan:
+                continue
+            self._control_issues.pop(entity_id, None)
+            self._force_refresh_devices.discard(entity_id)
+            _LOGGER.info("Climate command for %s observed late; clearing issue", entity_id)
+
     def _record_control_issue(self, entity_id: str, issue: str) -> None:
         """Store a user-visible control issue without issuing a bad command."""
         _LOGGER.warning("Skipping climate command for %s: %s", entity_id, issue)
