@@ -10,6 +10,7 @@ A custom Home Assistant integration that **automatically controls** climate devi
 - **Per-Schedule HVAC Modes**: Choose heating, cooling, or explicit off per schedule
 - **Presence-Based**: Schedules can require someone to be home
 - **Outdoor Temperature Bands**: Use `very cold`, `cold`, `mild`, `warm`, or the legacy compatibility band above the very-cold threshold
+- **Following Devices**: Optionally lower a second heating device to a floor while the economic decision is electric ([details](docs/RELEASE-2.13.0.md))
 - **Binary Sensors**: Monitor heating decisions and current state
 - **Decision Diagnostics**: Full visibility into heating logic
 

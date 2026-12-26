@@ -1,6 +1,8 @@
 # Heating Control 2.13.0
 
-Local candidate. Not pushed, tagged, published or installed.
+Heating devices outside the economic profile can follow its gas/electric decision,
+and lost commands are no longer abandoned. Existing installations keep their
+behaviour until the new option is switched on, apart from the fixes below.
 
 ## New: devices that follow the source decision
 
@@ -57,8 +59,9 @@ cooling and stop the economics), and do not enter its floor as an off temperatur
    before a retry. Profile members keep their single check after 10 seconds.
 5. If a room never confirms, or gas refuses its frost target, gas and rooms heat together for at most 30 minutes.
    Then gas takes over for 2 hours before electric is tried again
-   (`electric_unconfirmed_gas_fallback`). A manual room change after a finished
-   handover does not trigger this.
+   (`electric_unconfirmed_gas_fallback`). Only undelivered commands count: manual
+   changes of rooms or gas never trigger this. If the refused frost target still
+   lands during those 2 hours, the gas comfort target is sent once more.
 6. Smaller: `"off"` quoted in services.yaml; edit-schedule errors are shown; a
    schedule without away temperature can be edited; deleting all schedules
    sticks; outdoor values outside -50 to 60 °C and NaN count as a sensor fault;
@@ -72,7 +75,7 @@ two commands back to back, so skipping it is not provably safe.
 
 With healthy devices, profile commands and diagnostics are identical to 2.12.2.
 
-## Turning it on (after release, HACS install and one restart)
+## Turning it on (after the HACS update and one restart)
 
 Settings → Devices & services → Heating Control → Configure. Leave every value as
 shown, except on the page "Energy prices and source selection":
@@ -119,8 +122,13 @@ and only while the decision is electric.
 2. Full: do step 1, install v2.12.2 through HACS and restart once. 2.12.2 ignores
    the new keys. Its options flow keeps them, so they are harmless.
 
-## Known limit
+## Known limits
 
-If somebody returns a slow thermostat to exactly the setpoint it had before a
-command, before that command was seen, this looks like a lost command and it is
-sent again. Any other manual value stands until the next event or restart.
+- If somebody returns a slow thermostat to exactly the setpoint it had before a
+  command, before that command was seen, this looks like a lost command and it is
+  sent again. Any other manual value stands until the next event or restart.
+- After gas refused its frost target, setting gas to that same value by hand within
+  the 2 hour gas period is corrected once.
+- A frost target below the minimum of the gas thermostat is never sent. It is listed
+  as an issue, and gas and rooms then heat together without a time limit.
+- A manual room change while gas refuses its frost target also ends the time limit.

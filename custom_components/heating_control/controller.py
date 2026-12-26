@@ -104,6 +104,11 @@ class ClimateController:
         self._undelivered[entity_id] = _Undelivered(
             wanted, seen, 0 if wanted is None else time.time() + delay, attempts)
 
+    def note_missed(self, entity_id) -> None:
+        """Have the current decision sent again at the next opportunity."""
+        self._undelivered.pop(entity_id, None)
+        self._note_undelivered(entity_id, None, None)
+
     def forget_undelivered(self, entity_ids) -> None:
         for entity_id in entity_ids:
             self._undelivered.pop(entity_id, None)

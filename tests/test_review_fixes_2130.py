@@ -1,6 +1,5 @@
 """Regression tests for the 2.12.2 review findings; each fails on 2.12.2."""
 import asyncio
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,11 +9,11 @@ import pytest
 
 from custom_components.heating_control import coordinator as coordinator_module
 from custom_components.heating_control.controller import ClimateController
-from custom_components.heating_control.house18 import GAS, ROOMS
+from custom_components.heating_control.house18 import GAS
 from custom_components.heating_control.models import DeviceDecision
 from tests.conftest import DummyHass, DummyState
 from tests.test_calculate_heating_state import freeze_time, make_coordinator
-from tests.test_house18 import B, L, W, configuration, cycle, info, runtime, target  # noqa: F401
+from tests.test_house18 import B, L, W, cycle, info, runtime, target  # noqa: F401
 
 COMPONENT = Path(coordinator_module.__file__).parent
 
@@ -34,6 +33,12 @@ async def settle(controller):
         turn = asyncio.get_running_loop().create_future()
         asyncio.get_running_loop().call_soon(turn.set_result, None)
         await turn
+
+
+def with_verification(c):
+    """Let commands be checked afterwards, as in real Home Assistant."""
+    c.hass.async_create_task = lambda coro: asyncio.get_running_loop().create_task(coro)
+    c.async_request_refresh = AsyncMock()
 
 
 def fail_with(devices, entity, error):
@@ -207,6 +212,7 @@ def test_service_mode_options_are_strings():
 @pytest.mark.asyncio
 async def test_unconfirmed_room_ends_double_heating_on_gas(runtime):
     c, devices, _ = runtime
+    with_verification(c)
     c.config_entry.data['device_economics'][B] = {'heat_source': 'heat_pump', 'cop': 3}
     next(s for s in c.config_entry.data['schedules'] if s['id'] == 'bath')['temp_condition'] = 'always'
     await cycle(runtime)
@@ -220,8 +226,9 @@ async def test_unconfirmed_room_ends_double_heating_on_gas(runtime):
     c.hass.states.set(B, DummyState('off', {'temperature': 21, 'hvac_modes': ['heat', 'off']}))
     for _ in range(12 * 60):
         await minutes(runtime, 1)
+        await settle(c._controller)
         both += target(runtime, GAS)[1] == 19 and target(runtime, L)[0] == 'heat'
-    assert both <= 12 * 60 * .25
+    assert 0 < both <= 12 * 60 * .25
     assert target(runtime, GAS)[1] == 19 or target(runtime, L)[0] == 'heat'  # never without heat
 
 
@@ -467,3 +474,146 @@ async def test_manual_change_before_the_retry_is_not_overwritten(monkeypatch):
     ctl, sent = await _verify_run(monkeypatch, W, ('heat', {'temperature': 19}), ('heat', 16), by_hand)
     assert [s for _, s in sent].count('set_temperature') == 1
     assert not ctl.awaiting_delivery(W) and ctl.control_issues == ()
+
+
+# -- final check of 83d9158 -------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('follow', [False, True])
+@pytest.mark.parametrize('room', [('off', 19), ('heat', 22)])
+async def test_manual_room_and_gas_changes_both_stand(runtime, room, follow):
+    c, devices, _ = runtime
+    with_verification(c)
+    if follow:
+        c.config_entry.data.update(follow_source_enabled=True, follow_source_devices=[W],
+                                   follow_source_floor=16.0)
+    c.hass.states.get('sensor.elec').state = '.01'
+    await cycle(runtime)
+    await minutes(runtime, 2)
+    await settle(c._controller)
+    assert target(runtime, GAS) == ('heat', 10)
+    assert ('followers' in c._economic_diagnostics) is follow
+    c.hass.states.set(L, DummyState(room[0], {'temperature': room[1], 'hvac_modes': ['heat', 'off']}))
+    await minutes(runtime, 5)
+    c.hass.states.get(GAS).attributes['temperature'] = 20
+    devices.calls.clear()
+    for _ in range(180):
+        await minutes(runtime, 1)
+        await settle(c._controller)
+    assert (target(runtime, L), target(runtime, GAS)) == (room, ('heat', 20))
+    assert info(runtime)['selected_source'] == 'electric'
+    assert not [x for x in devices.calls if x[1] in (GAS, L)]
+
+
+@pytest.mark.asyncio
+async def test_scheduled_gas_next_to_electric_is_not_a_refusal(runtime):
+    c, devices, _ = runtime
+    for s in c.config_entry.data['schedules']:
+        if s['id'].startswith('gas'):
+            s['temp_condition'] = 'always'
+    fail_with(devices, GAS, asyncio.TimeoutError())
+    c.hass.states.get(GAS).attributes['temperature'] = 15
+    c.hass.states.get('sensor.elec').state = '.01'
+    await cycle(runtime)
+    await minutes(runtime, 60)
+    assert c._controller.awaiting_delivery(GAS)
+    assert info(runtime)['selected_source'] == 'electric'
+
+
+async def _into_gas_fallback(runtime):
+    c, devices, _ = runtime
+    await cycle(runtime)
+    await minutes(runtime, 1)
+    restore = _gas_refuses_frost(devices)
+    c.hass.states.get('sensor.elec').state = '.01'
+    await minutes(runtime, 5)
+    while info(runtime)['selected_source'] == 'electric':
+        await minutes(runtime, 1)
+    await minutes(runtime, 2)
+    assert target(runtime, GAS) == ('heat', 19) and target(runtime, L)[0] == 'off'
+    restore()
+
+
+@pytest.mark.asyncio
+async def test_late_setback_does_not_leave_the_house_unheated(runtime):
+    c, devices, _ = runtime
+    await _into_gas_fallback(runtime)
+    c.hass.states.get(GAS).attributes['temperature'] = 10  # lands now
+    await minutes(runtime, 2)
+    assert target(runtime, GAS) == ('heat', 19)
+    c.hass.states.get(GAS).attributes['temperature'] = 10  # only once: this one is manual
+    await minutes(runtime, 10)
+    assert target(runtime, GAS) == ('heat', 10)
+
+
+@pytest.mark.asyncio
+async def test_manual_gas_change_during_the_fallback_stands(runtime):
+    c, _, _ = runtime
+    await _into_gas_fallback(runtime)
+    c.hass.states.get(GAS).attributes['temperature'] = 15
+    await minutes(runtime, 20)
+    assert target(runtime, GAS) == ('heat', 15)
+
+
+@pytest.mark.parametrize('shown,covers', [(19, True), (18.5, True), (18, False), (10, False), (None, False)])
+def test_gas_covers_only_at_its_comfort_target(runtime, shown, covers):
+    c = runtime[0]
+    c.hass.states.get(GAS).attributes['temperature'] = shown
+    assert c._house18_gas_covers(DeviceDecision(GAS, True, (), 'heat', 19, None)) is covers
+
+
+@pytest.mark.asyncio
+async def test_missed_command_that_cannot_be_sent_is_closed():
+    ctl = ClimateController(DummyHass({W: DummyState('auto', {'temperature': 19, 'hvac_modes': ['auto']})}),
+                            settle_seconds=0, final_settle=0)
+    ctl.note_missed(W)
+    await ctl.async_apply([DeviceDecision(W, False, (), 'off', None, None)])
+    assert not ctl.awaiting_delivery(W) and ctl.take_due_undelivered() == set()
+
+
+@pytest.mark.asyncio
+async def test_manual_change_during_an_outage_at_the_check_stands(monkeypatch):
+    def outage(now, state):
+        state.state = 'unavailable'
+    ctl, _ = await _verify_run(monkeypatch, W, ('heat', {'temperature': 19}), ('heat', 16), outage)
+    ctl._hass.states.set(W, DummyState('heat', {'temperature': 21}))
+    assert ctl.awaiting_delivery(W)
+    ctl.take_due_undelivered()
+    assert not ctl.awaiting_delivery(W)
+
+
+@pytest.mark.asyncio
+async def test_manual_change_after_the_retry_ends_the_delivery(monkeypatch):
+    def by_hand(now, state):
+        if now >= 150:
+            state.attributes['temperature'] = 21
+    ctl, sent = await _verify_run(monkeypatch, W, ('heat', {'temperature': 19}), ('heat', 16), by_hand)
+    assert [s for _, s in sent].count('set_temperature') == 2
+    assert not ctl.awaiting_delivery(W) and ctl.control_issues == ()
+
+
+@pytest.mark.asyncio
+async def test_manual_change_after_a_resend_closes_the_old_record(monkeypatch):
+    real_init = ClimateController.__init__
+    def init(self, *a, **k):
+        real_init(self, *a, **k)
+        self._note_undelivered(W, ('heat', 16), ('heat', 19))
+    monkeypatch.setattr(ClimateController, '__init__', init)
+    def by_hand(now, state):
+        state.attributes['temperature'] = 21
+    ctl, _ = await _verify_run(monkeypatch, W, ('heat', {'temperature': 19}), ('heat', 16), by_hand)
+    assert not ctl.awaiting_delivery(W)
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_command_counts_as_awaiting(monkeypatch):
+    seen = []
+    ref = {}
+    real = ClimateController._schedule_observed_state_check
+    def schedule(self, *a, **k):
+        ref['ctl'] = self
+        real(self, *a, **k)
+    monkeypatch.setattr(ClimateController, '_schedule_observed_state_check', schedule)
+    await _verify_run(monkeypatch, W, ('heat', {'temperature': 19}), ('heat', 16),
+                      lambda now, state: seen.append(ref['ctl'].awaiting_delivery(W)) if ref else None)
+    assert seen and all(seen)

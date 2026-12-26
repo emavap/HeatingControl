@@ -557,6 +557,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             self._house18_state = next_state
             decisions = dict(desired)
             pending = []
+            rooms_refuse = gas_refuses = False
             if held:
                 pending = list(HOUSE18_MEMBERS & set(actual))
             elif source == 'gas':
@@ -566,21 +567,31 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                     # Confirm gas comfort setpoint before removing room heat.
                     pending = [e for e in HOUSE18_MEMBERS if e != HOUSE18_GAS
                                and e in desired and not desired[e].should_be_active]
+                if (g and g.should_be_active and getattr(self, '_house18_late_setback', False)
+                        and now < getattr(self, '_house18_pause_until', 0)
+                        and self._house18_gas_lowered(config)):
+                    # The refused setback landed after all, with the rooms off: send
+                    # the comfort target once more instead of reading it as manual.
+                    self._house18_late_setback = False
+                    self._controller.note_missed(HOUSE18_GAS)
             elif source == 'electric':
                 rooms = [d for e, d in desired.items() if e in HOUSE18_MEMBERS
                          and e != HOUSE18_GAS and d.should_be_active and d.hvac_mode == 'heat']
                 if rooms and not all(self._house18_observed(d) for d in rooms):
                     # Confirm scheduled rooms before existing gas-frost behavior.
                     pending = [HOUSE18_GAS] if HOUSE18_GAS in desired else []
-                # Also when gas does not take its frost target. A manual gas change
-                # ends the delivery record, so it never counts as double heating.
+                # Only our own undelivered commands count. A manual change ends the
+                # delivery record, so it never counts as a refusal.
                 gas = desired.get(HOUSE18_GAS)
-                gas_refuses = bool(rooms and not pending and gas and not gas.should_be_active
+                gas_refuses = bool(rooms and gas and not gas.should_be_active
                                    and self._controller.awaiting_delivery(HOUSE18_GAS))
+                rooms_refuse = any(
+                    not self._house18_observed(d) and self._controller.awaiting_delivery(d.entity_id)
+                    for d in rooms)
             # Double heating: rooms heat or try to while gas still holds comfort.
             self._house18_double_heating = bool(
-                not held and source == 'electric' and (pending or gas_refuses)
-                and not self._house18_gas_lowered(config))
+                (rooms_refuse or gas_refuses) and not self._house18_gas_lowered(config))
+            self._house18_gas_refuses = gas_refuses
             for e in pending:
                 decisions[e] = replace(desired[e], hvac_mode=None)
             previous = getattr(self, '_house18_previous_decisions', {})
@@ -652,8 +663,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         target it stays at comfort. Either way both would heat on.
         After HOUSE18_UNCONFIRMED_LIMIT the safe source (gas, which covers all
         rooms) takes over for HOUSE18_UNCONFIRMED_PAUSE; then electric may retry.
-        A completed handover never triggers this, so later manual room changes
-        are left alone.
+        Only undelivered commands count, so manual changes are left alone.
         """
         if manual or source != 'electric':
             self._house18_double_since = None
@@ -669,6 +679,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 return source, reason, next_state
             _LOGGER.warning("Gas and rooms kept heating together; gas takes over for a while")
             self._house18_pause_until = now + HOUSE18_UNCONFIRMED_PAUSE
+            self._house18_late_setback = getattr(self, '_house18_gas_refuses', False)
             self._house18_double_since = None
         saved = self._house18_state or {}
         since = saved.get('since', now) if saved.get('source') == 'gas' else now
