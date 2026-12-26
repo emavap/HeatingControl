@@ -8,7 +8,7 @@
   "integration_type": "device",
   "iot_class": "calculated",
   "requirements": [],
-  "version": "2.12.2",
+  "version": "2.13.0",
   "dashboards": {
     "smart_heating": "dashboard.py"
   }

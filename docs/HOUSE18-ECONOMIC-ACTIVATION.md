@@ -13,7 +13,8 @@ HC1 climate.thermostat_hc1 serves ALL House18. Electric devices cover only:
 - office: climate.aircobedroom2_aircobedroom2
 - bathroom: climate.black_heater (resistance)
 
-House16 is never merged into this source policy. No complete room list, verified
+House16 is never a member of this source policy. Since 2.13.0 it can optionally
+FOLLOW the finished decision (see RELEASE-2.13.0.md) without influencing it. No complete room list, verified
 valves, exclusive pairs or coverage_complete declaration is invented.
 
 Every coordinator cycle evaluates actual-weather schedules normally and evaluates

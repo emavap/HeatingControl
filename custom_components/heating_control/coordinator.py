@@ -21,6 +21,7 @@ from .safety_policy import outdoor_max_age_seconds, safety_limits
 from .price_gate import apply_price_gate
 from .house18 import (GAS as HOUSE18_GAS, MEMBERS as HOUSE18_MEMBERS,
                       select as select_house18, validate_state as validate_house18_state)
+from .follow_source import FollowerLane, settings as follow_settings
 from .economic_dispatch import validate_zones, choose, safe_source, zone_decisions
 from homeassistant.helpers.storage import Store
 
@@ -212,6 +213,16 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         """
         device_off_temperatures = self.config.get(CONF_DEVICE_OFF_TEMPERATURES, {})
         self._controller.update_device_off_temperatures(device_off_temperatures)
+        lane = self.__dict__.get('_follower_lane')
+        if lane is not None:
+            lane.controller.update_device_off_temperatures(device_off_temperatures)
+
+    async def async_retire_controllers(self) -> None:
+        """Permanently stop every command lane before unload or replacement."""
+        await self._controller.async_shutdown()
+        lane = self.__dict__.get('_follower_lane')
+        if lane is not None:
+            await lane.async_shutdown()
 
     def get_schedule_by_id(self, schedule_id: str) -> Optional[Dict[str, Any]]:
         """Get schedule config by ID or name.
@@ -300,6 +311,10 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             snapshot, should_apply_control, should_reset_history
         )
         snapshot, house18_changed = await self._async_house18_selection(snapshot)
+        # Followers only read the finished decision; their commands run in their
+        # own background lane, so nothing below waits for them.
+        snapshot, followers = self._plan_followers(
+            snapshot, should_apply_control, should_reset_history)
         if house18_changed and not should_apply_control:
             # Tariff crossing: ONLY changed House18 targets; preserve House16.
             await self._async_apply_control(
@@ -323,7 +338,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                     preserve_history=economic_members,
                 )
             else:
-                timed_out_devices = await self._async_apply_control(snapshot.device_decisions.values())
+                timed_out_devices = await self._async_apply_control(
+                    d for e, d in snapshot.device_decisions.items() if e not in followers)
             self._timed_out_devices = set(timed_out_devices)
             self._control_issues = self._controller.control_issues
             self._unconfirmed_devices = self._controller.unconfirmed_devices
@@ -361,12 +377,15 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             # cycle that timed out above plans the same change again.
             self._house18_previous_decisions = self._house18_planned_decisions
         if not should_apply_control:
-            await self._async_resend_undelivered(snapshot)
+            await self._async_resend_undelivered(snapshot, followers)
 
         self._controller.clear_resolved_observation_issues()
         self._control_issues = self._controller.control_issues
+        self._merge_follower_status(followers)
         await self._async_house_feedback(snapshot)
         self._update_previous_states(snapshot)
+        if followers:
+            self._follower_lane.cycle_completed()
 
         self._update_cycle_timed_out = False  # this cycle got through
         # Enrich snapshot with watchdog data
@@ -374,10 +393,10 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
 
         return snapshot
 
-    async def _async_resend_undelivered(self, snapshot) -> None:
+    async def _async_resend_undelivered(self, snapshot, followers) -> None:
         """Send lost commands again, with today's decision for that device."""
         due = sorted((e for e in self._controller.take_due_undelivered()
-                      if e in snapshot.device_decisions
+                      if e in snapshot.device_decisions and e not in followers
                       and snapshot.device_decisions[e].hvac_mode is not None),
                      key=lambda e: (e != HOUSE18_GAS, e))
         if not due:
@@ -389,6 +408,57 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         self._timed_out_devices = set(await self._async_apply_control(
             [snapshot.device_decisions[entity]],
             preserve_history=set(snapshot.device_decisions)))
+
+    def _plan_followers(self, snapshot, apply, reset):
+        """Apply the finished source decision to follower devices.
+
+        Returns the snapshot with their applied targets and the set of devices
+        handled by the follower lane. Any problem leaves them on their schedule
+        under the normal controller, exactly as without this feature.
+        """
+        options = follow_settings(self.config)
+        if not options.enabled:
+            return snapshot, frozenset()
+        selection = self._economic_diagnostics.get('house18')
+        if not options.active or not selection:
+            self._economic_diagnostics['followers'] = {
+                e: {'following': False, 'reason': 'economic_control_disabled'}
+                for e in options.devices}
+            return snapshot, frozenset()
+        try:
+            lane = self.__dict__.get('_follower_lane')
+            if lane is None:
+                lane = self._follower_lane = FollowerLane(self.hass, ClimateController(
+                    self.hass,
+                    settle_seconds=DEFAULT_SETTLE_SECONDS,
+                    final_settle=DEFAULT_FINAL_SETTLE,
+                    device_off_temperatures=self.config.get(CONF_DEVICE_OFF_TEMPERATURES, {}),
+                    status_changed_callback=self.async_request_refresh,
+                    immediate_retry=False,
+                ))
+            transition = (snapshot.anyone_home, snapshot.diagnostics.outdoor_temp_state, tuple(
+                (key, d.is_active, d.hvac_mode, d.target_temp, d.target_fan)
+                for key, d in snapshot.schedule_decisions.items()))
+            applied, info = lane.plan(
+                self.config, options, snapshot.device_decisions,
+                selection['selected_source'], selection['reason'],
+                apply=apply, reset=apply and reset, transition=transition,
+                auto_enabled=snapshot.diagnostics.auto_heating_enabled)
+        except Exception:
+            _LOGGER.exception('Follower planning failed; followers keep their schedule')
+            return snapshot, frozenset()
+        self._economic_diagnostics['followers'] = info
+        return replace(snapshot, device_decisions={
+            **snapshot.device_decisions, **applied}), frozenset(applied)
+
+    def _merge_follower_status(self, followers) -> None:
+        if not followers:
+            return
+        lane = self._follower_lane
+        lane.controller.clear_resolved_observation_issues()
+        self._timed_out_devices |= lane.take_timed_out()
+        self._control_issues += lane.controller.control_issues
+        self._unconfirmed_devices += lane.controller.unconfirmed_devices
 
     async def _async_apply_control(self, decisions, *, preserve_history=()):
         """Recheck explicit intent atomically with dispatch (same lock order as API)."""
@@ -631,6 +701,9 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                            and entity_id in HOUSE18_MEMBERS else [entity_id])
                 self._controller.clear_history(members)
                 self._controller.forget_undelivered(members)
+            lane = self.__dict__.get('_follower_lane')
+            if lane is not None and entity_id in lane.members:
+                lane.forget(entity_id)
         await self.async_request_refresh()
 
     async def _async_house_feedback(self, snapshot):
@@ -695,6 +768,14 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                     # No unsolicited room heating; only gas restoration or off commands.
                     and (e == gas or not d.should_be_active)]
         if selected and snapshot.diagnostics.auto_heating_enabled:
+            lane = self.__dict__.get('_follower_lane')
+            if lane is not None and lane.members:
+                for d in selected:
+                    if d.entity_id in lane.members:
+                        lane.queue_reconcile(d)
+                selected = [d for d in selected if d.entity_id not in lane.members]
+                if not selected:
+                    return
             await self._controller.async_reconcile(selected, all_members=decisions)
 
     async def _async_economic_selection(self, snapshot, comfort_transition, reset_history):
@@ -2249,7 +2330,12 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         # pending verification retry so heat cannot be re-sent after master-off).
         if not enabled:
             climate_devices = source.get(CONF_CLIMATE_DEVICES, [])
-            timed_out = await self._controller.async_master_off(climate_devices)
+            lane = self.__dict__.get('_follower_lane')
+            followers = lane.members if lane is not None else frozenset()
+            timed_out = await self._controller.async_master_off(
+                [e for e in climate_devices if e not in followers])
+            if followers:
+                timed_out += await lane.async_master_off(followers)
             for device_entity_id in timed_out:
                 _LOGGER.warning(
                     "Failed to turn off device %s (timed out)", device_entity_id

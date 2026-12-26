@@ -5,6 +5,9 @@ import voluptuous as vol
 from .total_cost import validate as validate_total_cost
 from .relative_ratio import validate as validate_relative_ratio
 from .gas_conversion import GasConversion
+from .follow_source import (DEVICES_KEY as FOLLOW_DEVICES, ENABLED_KEY as FOLLOW_ENABLED,
+    FLOOR_DEFAULT, FLOOR_KEY as FOLLOW_FLOOR, FLOOR_MAX, FLOOR_MIN, FLOOR_STEP,
+    eligible as eligible_followers, valid_floor)
 from .economic_dispatch import MODES, BANDS, validate_zones
 from homeassistant.helpers import selector
 from .device_economics import (
@@ -50,6 +53,13 @@ class EconomicsFlowMixin:
                     user_input = {**user_input, OUTDOOR_MAX_AGE_KEY: value}
                 if not valid_outdoor_max_age_minutes(value):
                     errors[OUTDOOR_MAX_AGE_KEY] = 'invalid_outdoor_max_age'
+            if FOLLOW_FLOOR in user_input and not valid_floor(user_input[FOLLOW_FLOOR]):
+                errors[FOLLOW_FLOOR] = 'invalid_follow_floor'
+            if user_input.get(FOLLOW_ENABLED) is True:
+                followers = user_input.get(FOLLOW_DEVICES, self._stored_followers())
+                if not followers or not set(followers) <= set(
+                        eligible_followers(self._selected_climate_entities)):
+                    errors[FOLLOW_DEVICES] = 'invalid_follow_devices'
             if user_input.get('source_selection_mode', 'legacy_temperature') not in MODES:
                 errors['base'] = 'invalid_economics'
         if user_input is not None and not errors:
@@ -105,6 +115,15 @@ class EconomicsFlowMixin:
                 selector.NumberSelector(selector.NumberSelectorConfig(
                     min=OUTDOOR_MAX_AGE_MIN_MIN, max=OUTDOOR_MAX_AGE_MAX_MIN, step=1,
                     mode='box', unit_of_measurement='min')),
+            vol.Required(FOLLOW_ENABLED, default=self._global_settings.get(FOLLOW_ENABLED) is True):
+                selector.BooleanSelector(),
+            vol.Optional(FOLLOW_DEVICES, description={'suggested_value': self._stored_followers()}):
+                selector.EntitySelector(selector.EntitySelectorConfig(domain='climate', multiple=True)),
+            vol.Required(FOLLOW_FLOOR, default=self._global_settings.get(FOLLOW_FLOOR)
+                         if valid_floor(self._global_settings.get(FOLLOW_FLOOR)) else FLOOR_DEFAULT):
+                selector.NumberSelector(selector.NumberSelectorConfig(
+                    min=FLOOR_MIN, max=FLOOR_MAX, step=FLOOR_STEP, mode='box',
+                    unit_of_measurement='°C')),
             vol.Required('source_selection_mode', default=self._global_settings.get('source_selection_mode', 'legacy_temperature')):
                 selector.SelectSelector(selector.SelectSelectorConfig(options=list(MODES))),
             vol.Required(
@@ -162,6 +181,12 @@ class EconomicsFlowMixin:
         return self.async_show_form(
             step_id="economic_prices", data_schema=vol.Schema(fields), errors=errors
         )
+
+    def _stored_followers(self):
+        """Configured followers that are still managed and allowed to follow."""
+        stored = self._global_settings.get(FOLLOW_DEVICES)
+        allowed = eligible_followers(self._selected_climate_entities)
+        return [e for e in stored if e in allowed] if isinstance(stored, (list, tuple)) else []
 
     async def async_step_gas_conversion(self, user_input=None):
         """Typed gas m3->kWh conversion (calibrated historical factor or physical H/L gas)."""

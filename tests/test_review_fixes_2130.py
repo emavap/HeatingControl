@@ -57,6 +57,11 @@ async def test_failed_gas_command_is_sent_again_until_it_lands(runtime, error):
     assert target(runtime, GAS) == ('heat', 19)
     await minutes(runtime, 1)
     assert not any(GAS in i for i in c._control_issues)
+    # Delivered: the record is closed, so a later manual return to 10 stands.
+    c.hass.states.get(GAS).attributes['temperature'] = 10
+    devices.calls.clear()
+    await minutes(runtime, 40)
+    assert target(runtime, GAS) == ('heat', 10) and not [x for x in devices.calls if x[1] == GAS]
 
 
 @pytest.mark.asyncio

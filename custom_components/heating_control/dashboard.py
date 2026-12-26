@@ -28,6 +28,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import slugify
 
+from .follow_source import settings as follow_settings
 from .const import (
     CONF_CLIMATE_DEVICES,
     CONF_DEVICE_TRACKERS,
@@ -146,6 +147,10 @@ class HeatingControlDashboardStrategy(Strategy):
                           "entity": ENTITY_DECISION_DIAGNOSTICS,
                           "entry_id": entry_id})
 
+            follower_card = self._build_follower_card(coordinator)
+            if follower_card:
+                cards.append(follower_card)
+
             # Climate controls section
             climate_cards = self._build_climate_grid(climate_entities)
             if climate_cards:
@@ -226,6 +231,27 @@ class HeatingControlDashboardStrategy(Strategy):
                 },
             ],
         }
+
+    def _build_follower_card(self, coordinator) -> Optional[Dict[str, Any]]:
+        """Live status of devices that follow the source decision (only if enabled)."""
+        options = follow_settings(coordinator.config)
+        if not options.enabled or not options.devices:
+            return None
+        lines = ["### Following the source decision"]
+        for entity in options.devices:
+            name = self._friendly_name(entity).replace("{", "").replace("}", "")
+            lines.append(
+                "{% set f = ((state_attr('" + ENTITY_DECISION_DIAGNOSTICS
+                + "', 'source_selection') or {}).get('followers') or {}).get('" + entity + "') or {} %}"
+                "**" + name + "**: "
+                "{{ 'following' if f.get('following') else 'not following' }}, "
+                "source {{ f.get('current_source') or '—' }}  \n"
+                "Scheduled {{ f.get('scheduled_target') if f.get('scheduled_target') is not none else '—' }}°, "
+                "applied {{ f.get('applied_target') if f.get('applied_target') is not none else '—' }}°, "
+                "thermostat now {{ f.get('observed_target') if f.get('observed_target') is not none else '—' }}°  \n"
+                "Reason: {{ (f.get('reason') or 'no data') | replace('_', ' ') }}"
+            )
+        return {"type": "markdown", "content": "\n\n".join(lines)}
 
     def _build_status_grid(
         self,

@@ -63,7 +63,10 @@ class ClimateController:
         final_settle: int,
         device_off_temperatures: Optional[Dict[str, float]] = None,
         status_changed_callback: Optional[Callable[[], Awaitable[None] | None]] = None,
+        immediate_retry: bool = True,
     ) -> None:
+        # False: an unseen command is only sent again by the slower resend.
+        self._immediate_retry = immediate_retry
         self._hass = hass
         self._settle_seconds = settle_seconds
         self._final_settle = final_settle
@@ -202,6 +205,51 @@ class ClimateController:
             decisions = list(decisions)
             self.clear_history(d.entity_id for d in decisions)
             return await self._async_apply_locked(decisions, preserve_history=all_members)
+
+    async def async_apply_events(self, take) -> list[str]:
+        """Apply queued follower events; ``take`` is called once the lock is held.
+
+        ``take()`` returns ``{entity_id: (decision, kind)}``. Kinds: ``reset``
+        re-sends everything (a schedule event), ``source`` sends only what the
+        device does not already show, ``apply`` sends only what differs from the
+        last command. Returns the devices whose service call timed out.
+        """
+        lock = self.__dict__.setdefault('_command_lock', asyncio.Lock())
+        async with lock:
+            batch = take()
+            if self._retired:
+                return []
+            self._timed_out_devices.clear()
+            for entity_id, (decision, kind) in batch.items():
+                state = self._hass.states.get(entity_id)
+                if kind == "reset":
+                    self.clear_history([entity_id])
+                elif kind == "source" and self._shown(entity_id) is not None:
+                    if self._already_applied(decision):
+                        continue
+                    self._force_refresh_devices.discard(entity_id)
+                    self._history[entity_id] = _DeviceCommandState(
+                        hvac_mode=decision.hvac_mode if state.state == decision.hvac_mode else None,
+                        temperature=None,
+                        fan=decision.target_fan,
+                    )
+                try:
+                    await self._apply_device(decision)
+                except Exception:  # logged and recorded by _apply_device
+                    continue
+            return list(self._timed_out_devices)
+
+    def _already_applied(self, decision: DeviceDecision) -> bool:
+        """Observed as wanted, and no different command may still be in flight."""
+        entity_id = decision.entity_id
+        if entity_id in self._force_refresh_devices or not self._observed_decision(decision):
+            return False
+        last = self._history.get(entity_id)
+        return last is None or (
+            last.hvac_mode == decision.hvac_mode
+            and (decision.target_temp is None or last.temperature is not None
+                 and abs(last.temperature - decision.target_temp) <= TEMPERATURE_EPSILON)
+        )
 
     async def async_master_off(self, entities: Iterable[str]) -> list[str]:
         """Turn every listed device off through the single writer.
@@ -645,6 +693,7 @@ class ClimateController:
                     effective_hvac_mode,
                     effective_temp,
                     target_fan if fan_changed else None,
+                    retry_allowed=self._immediate_retry,
                 )
 
         except (ServiceNotFound, HomeAssistantError) as err:
@@ -799,7 +848,9 @@ class ClimateController:
         self._unconfirmed_devices.discard(entity_id)
         self._force_refresh_devices.add(entity_id)
         if not retry_allowed:
-            self._control_issues[entity_id] = "command was not observed after retry"
+            self._control_issues[entity_id] = (
+                "command was not observed after retry" if self._immediate_retry
+                else "command was not observed; sending again later")
             self._note_undelivered(entity_id, (hvac_mode, temperature), self._shown(entity_id))
             _LOGGER.warning("Climate command for %s was not observed after retry", entity_id)
             self._notify_status_changed()

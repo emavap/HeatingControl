@@ -64,10 +64,16 @@
           "house18_economic_control": "House18 economic schedules (gas uses existing very-cold comfort; partial electric coverage)",
           "schedule_total_cost_json": "Schedule total-cost model (validated JSON: off/active, explicit engineering load bounds)",
           "relative_heat_ratio_json": "Relative heat-price ratio policy (validated JSON: off/active, zone groups and allowed ratios)",
-          "outdoor_temp_max_age_minutes": "Outdoor temperature maximum age (minutes; 30–360, default 120 = 2 h)"
+          "outdoor_temp_max_age_minutes": "Outdoor temperature maximum age (minutes; 30–360, default 120 = 2 h)",
+          "follow_source_enabled": "Let selected heating devices follow the source decision",
+          "follow_source_devices": "Heating devices that follow",
+          "follow_source_floor": "Lowest target while electric is chosen (°C)"
         },
         "data_description": {
-          "outdoor_temp_max_age_minutes": "House18 falls back to gas when the outdoor sensor has not reported for longer than this. Enter minutes: 240 = 4 h. Price, room and actuator freshness checks are unchanged."
+          "outdoor_temp_max_age_minutes": "House18 falls back to gas when the outdoor sensor has not reported for longer than this. Enter minutes: 240 = 4 h. Price, room and actuator freshness checks are unchanged.",
+          "follow_source_enabled": "Off by default. Needs the economic schedules above. When electric is chosen, the target of the selected devices is lowered to the floor below. For any other decision they keep their own schedule. They never influence the decision.",
+          "follow_source_devices": "Choose heating-only thermostats from the managed devices, for example a second boiler. Devices that already belong to the economic profile are not allowed. Nothing replaces the heat of a following device.",
+          "follow_source_floor": "10 to 25 °C in steps of 0.5; default 17. The thermostat heats by itself below this value. A lower scheduled target is never raised."
         }
       },
       "device_economics": {
@@ -141,7 +147,9 @@
       "invalid_economics": "Use a positive finite COP or an efficiency above 0 and at most 100%.",
       "invalid_gas_conversion": "Invalid gas conversion: values must be finite, within physical bounds, and a gauge/absolute pressure must give a plausible absolute pressure.",
       "invalid_zone": "Zone rejected: {detail}",
-      "invalid_outdoor_max_age": "Enter whole minutes between 30 and 360 (6 h)."
+      "invalid_outdoor_max_age": "Enter whole minutes between 30 and 360 (6 h).",
+      "invalid_follow_floor": "Enter a floor between 10 and 25 °C in steps of 0.5.",
+      "invalid_follow_devices": "Choose at least one managed heating device that is not part of the economic profile."
     },
     "abort": {
       "already_configured": "Heating Control is already configured"
@@ -238,10 +246,16 @@
           "house18_economic_control": "House18 economic schedules (gas uses existing very-cold comfort; partial electric coverage)",
           "schedule_total_cost_json": "Schedule total-cost model (validated JSON: off/active, explicit engineering load bounds)",
           "relative_heat_ratio_json": "Relative heat-price ratio policy (validated JSON: off/active, zone groups and allowed ratios)",
-          "outdoor_temp_max_age_minutes": "Outdoor temperature maximum age (minutes; 30–360, default 120 = 2 h)"
+          "outdoor_temp_max_age_minutes": "Outdoor temperature maximum age (minutes; 30–360, default 120 = 2 h)",
+          "follow_source_enabled": "Let selected heating devices follow the source decision",
+          "follow_source_devices": "Heating devices that follow",
+          "follow_source_floor": "Lowest target while electric is chosen (°C)"
         },
         "data_description": {
-          "outdoor_temp_max_age_minutes": "House18 falls back to gas when the outdoor sensor has not reported for longer than this. Enter minutes: 240 = 4 h. Price, room and actuator freshness checks are unchanged."
+          "outdoor_temp_max_age_minutes": "House18 falls back to gas when the outdoor sensor has not reported for longer than this. Enter minutes: 240 = 4 h. Price, room and actuator freshness checks are unchanged.",
+          "follow_source_enabled": "Off by default. Needs the economic schedules above. When electric is chosen, the target of the selected devices is lowered to the floor below. For any other decision they keep their own schedule. They never influence the decision.",
+          "follow_source_devices": "Choose heating-only thermostats from the managed devices, for example a second boiler. Devices that already belong to the economic profile are not allowed. Nothing replaces the heat of a following device.",
+          "follow_source_floor": "10 to 25 °C in steps of 0.5; default 17. The thermostat heats by itself below this value. A lower scheduled target is never raised."
         }
       },
       "device_economics": {
@@ -315,7 +329,9 @@
       "invalid_economics": "Use a positive finite COP or an efficiency above 0 and at most 100%.",
       "invalid_gas_conversion": "Invalid gas conversion: values must be finite, within physical bounds, and a gauge/absolute pressure must give a plausible absolute pressure.",
       "invalid_zone": "Zone rejected: {detail}",
-      "invalid_outdoor_max_age": "Enter whole minutes between 30 and 360 (6 h)."
+      "invalid_outdoor_max_age": "Enter whole minutes between 30 and 360 (6 h).",
+      "invalid_follow_floor": "Enter a floor between 10 and 25 °C in steps of 0.5.",
+      "invalid_follow_devices": "Choose at least one managed heating device that is not part of the economic profile."
     }
   }
 }

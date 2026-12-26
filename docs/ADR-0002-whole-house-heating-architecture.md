@@ -92,3 +92,17 @@ official HA options flow. It normalizes pair mode/generic gate to inert legacy,
 requires no false coverage declarations, and preserves unknown top-level options,
 disabled flags, trackers, schedules, device models and frost through a real options-
 manager enable/disable roundtrip. Raw live core.config_entries editing is NOT needed.
+
+## Followers of the source decision (2026-12-26, 2.13.0)
+
+Marco replaced "House16 remains independent": its boiler follows the same final
+decision as House18. House16 has no electric heating, so it is lowered to a floor
+instead of being switched off. Decisions:
+- Follower, not member: membership would feed its `auto` schedule into the cooling
+  gate and let it influence the economics.
+- Separate command lane (a second `ClimateController`, background task). This is a
+  deliberate exception to "one writer": each device still has exactly one writer.
+- Its own dwell for lowering again, because a `legacy` interruption clears the
+  profile's dwell. Restoring heat is never delayed.
+- Undelivered commands are tracked in the controller and sent again at a bounded
+  rate; a manual change ends that.

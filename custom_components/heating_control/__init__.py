@@ -261,7 +261,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Heating Control from a config entry."""
     previous = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if previous is not None:
-        await previous._controller.async_shutdown()
+        await previous.async_retire_controllers()
     coordinator = HeatingControlCoordinator(hass, entry)
 
     await coordinator.async_config_entry_first_refresh()
@@ -303,7 +303,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if entry_store is not None:
             coordinator = entry_store.get(entry.entry_id)
             if coordinator is not None:
-                await coordinator._controller.async_shutdown()
+                await coordinator.async_retire_controllers()
             entry_store.pop(entry.entry_id, None)
             if not entry_store:
                 await _async_unregister_services(hass)
