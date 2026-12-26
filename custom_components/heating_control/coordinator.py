@@ -80,6 +80,9 @@ from .models import DeviceDecision, DiagnosticsSnapshot, HeatingStateSnapshot, S
 _LOGGER = logging.getLogger(__name__)
 
 MINUTES_PER_DAY = 24 * 60
+HOUSE18_UNCONFIRMED_LIMIT = 1800
+HOUSE18_UNCONFIRMED_PAUSE = 7200
+OUTDOOR_TEMP_PLAUSIBLE = (-50.0, 60.0)
 
 HVAC_MODES_WITH_TEMPERATURE = {"heat", "cool", "heat_cool", "auto"}
 
@@ -241,6 +244,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         """
         start_time = time.time()
         self._last_update_start = start_time
+        forced = self._force_update
 
         # Check if previous update is stuck
         if self._last_update_complete:
@@ -272,6 +276,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             self._last_update_complete = end_time
             self._last_update_duration = end_time - start_time
             self._update_cycle_timed_out = True
+            self._force_update = self._force_update or forced  # not applied yet
             raise UpdateFailed(
                 f"Heating control update exceeded {UPDATE_CYCLE_TIMEOUT}s watchdog timeout"
             ) from err
@@ -280,6 +285,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             end_time = time.time()
             self._last_update_complete = end_time
             self._last_update_duration = end_time - start_time
+            self._force_update = self._force_update or forced
             raise UpdateFailed(f"Error updating heating control: {err}") from err
 
     async def _async_update_data_internal(self) -> HeatingStateSnapshot:
@@ -350,15 +356,39 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             self._control_issues = self._controller.control_issues
             self._unconfirmed_devices = self._controller.unconfirmed_devices
 
+        if '_house18_planned_decisions' in self.__dict__:
+            # Only now are the profile targets really handed to the controller; a
+            # cycle that timed out above plans the same change again.
+            self._house18_previous_decisions = self._house18_planned_decisions
+        if not should_apply_control:
+            await self._async_resend_undelivered(snapshot)
+
         self._controller.clear_resolved_observation_issues()
         self._control_issues = self._controller.control_issues
         await self._async_house_feedback(snapshot)
         self._update_previous_states(snapshot)
 
+        self._update_cycle_timed_out = False  # this cycle got through
         # Enrich snapshot with watchdog data
         snapshot = self._add_watchdog_diagnostics(snapshot)
 
         return snapshot
+
+    async def _async_resend_undelivered(self, snapshot) -> None:
+        """Send lost commands again, with today's decision for that device."""
+        due = sorted((e for e in self._controller.take_due_undelivered()
+                      if e in snapshot.device_decisions
+                      and snapshot.device_decisions[e].hvac_mode is not None),
+                     key=lambda e: (e != HOUSE18_GAS, e))
+        if not due:
+            return
+        # One device per cycle: several hanging devices must not time out the cycle.
+        entity = due[0]
+        _LOGGER.info("Sending the undelivered command for %s again", entity)
+        self._controller.clear_history([entity])
+        self._timed_out_devices = set(await self._async_apply_control(
+            [snapshot.device_decisions[entity]],
+            preserve_history=set(snapshot.device_decisions)))
 
     async def _async_apply_control(self, decisions, *, preserve_history=()):
         """Recheck explicit intent atomically with dispatch (same lock order as API)."""
@@ -441,6 +471,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 config, self.hass.states, actual, cold, snapshot.diagnostics.outdoor_temp,
                 now, self._house18_state, total_proposal, relative_proposal)
             held = {e: until for e, until in manual.items() if e in HOUSE18_MEMBERS}
+            source, reason, next_state = self._house18_unconfirmed_guard(
+                source, reason, next_state, now, bool(held))
             if held:
                 reason = 'confirmed_manual_hold'
                 next_state = self._house18_state or {}
@@ -469,12 +501,16 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 if rooms and not all(self._house18_observed(d) for d in rooms):
                     # Confirm scheduled rooms before existing gas-frost behavior.
                     pending = [HOUSE18_GAS] if HOUSE18_GAS in desired else []
+            # Double heating: rooms unconfirmed while gas still holds comfort.
+            self._house18_double_heating = bool(
+                not held and source == 'electric' and pending
+                and not self._house18_gas_lowered(config))
             for e in pending:
                 decisions[e] = replace(desired[e], hvac_mode=None)
             previous = getattr(self, '_house18_previous_decisions', {})
             changed = {e for e in HOUSE18_MEMBERS & set(decisions)
                        if decisions[e] != previous.get(e)}
-            self._house18_previous_decisions = dict(decisions)
+            self._house18_planned_decisions = dict(decisions)
             def target_record(entity, decision):
                 record = decision.as_dict()
                 frost = config.get(CONF_DEVICE_OFF_TEMPERATURES, {}).get(entity)
@@ -513,6 +549,44 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             diagnostics = replace(snapshot.diagnostics, active_devices=sum(
                 d.should_be_active for d in desired.values()))
             return replace(snapshot, device_decisions=decisions, diagnostics=diagnostics), changed
+
+    def _house18_gas_lowered(self, config):
+        """True once gas shows its configured frost target."""
+        state = self.hass.states.get(HOUSE18_GAS)
+        frost = config.get(CONF_DEVICE_OFF_TEMPERATURES, {}).get(HOUSE18_GAS)
+        try:
+            return state.state == 'off' or (
+                frost is not None and float(state.attributes.get('temperature')) <= frost + .5)
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    def _house18_unconfirmed_guard(self, source, reason, next_state, now, manual):
+        """Bound the time that gas and rooms heat together.
+
+        If a room never confirms, gas may not be lowered, so both would heat on.
+        After HOUSE18_UNCONFIRMED_LIMIT the safe source (gas, which covers all
+        rooms) takes over for HOUSE18_UNCONFIRMED_PAUSE; then electric may retry.
+        A completed handover never triggers this, so later manual room changes
+        are left alone.
+        """
+        if manual or source != 'electric':
+            self._house18_double_since = None
+            return source, reason, next_state
+        if now >= getattr(self, '_house18_pause_until', 0):
+            if not getattr(self, '_house18_double_heating', False):
+                self._house18_double_since = None
+                return source, reason, next_state
+            since = getattr(self, '_house18_double_since', None)
+            if since is None:
+                since = self._house18_double_since = now
+            if now - since < HOUSE18_UNCONFIRMED_LIMIT:
+                return source, reason, next_state
+            _LOGGER.warning("Room heating stayed unconfirmed; gas takes over for a while")
+            self._house18_pause_until = now + HOUSE18_UNCONFIRMED_PAUSE
+            self._house18_double_since = None
+        saved = self._house18_state or {}
+        since = saved.get('since', now) if saved.get('source') == 'gas' else now
+        return 'gas', 'electric_unconfirmed_gas_fallback', {'source': 'gas', 'since': since}
 
     def _house18_observed(self, decision):
         """HVAC and target acknowledgement only; never burner/output proof."""
@@ -556,6 +630,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 members = (HOUSE18_MEMBERS if self.config.get('house18_economic_control') is True
                            and entity_id in HOUSE18_MEMBERS else [entity_id])
                 self._controller.clear_history(members)
+                self._controller.forget_undelivered(members)
         await self.async_request_refresh()
 
     async def _async_house_feedback(self, snapshot):
@@ -1394,6 +1469,9 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             outdoor_temp = float(state.state)
         except (ValueError, TypeError):
             return self._handle_unavailable_outdoor_temp(sensor_entity, state.state, "invalid")
+        low, high = OUTDOOR_TEMP_PLAUSIBLE
+        if not low <= outdoor_temp <= high:  # also rejects NaN and infinity
+            return self._handle_unavailable_outdoor_temp(sensor_entity, state.state, "implausible")
 
         self._outdoor_temp_fault_active = False
 

@@ -138,3 +138,16 @@ phys.hass={states:{'sensor.test':{attributes:{entry_id:'entry-abc',
 assert.strictEqual(phys.shadowRoot.getElementById('physical').style.display,'block');
 assert.strictEqual(phys.shadowRoot.getElementById('ratio').style.display,'none');
 console.log('render/interaction assertions passed');
+// A state update must not wipe values being typed, and still follows stored values.
+const typing=new Card();typing.setConfig({entity:'sensor.test',entry_id:'entry-abc'});
+typing.hass=relativeHass('entry-abc');
+typing.shadowRoot.getElementById('rT0').value='1.45';
+typing.hass=relativeHass('entry-abc');
+assert.strictEqual(typing.shadowRoot.getElementById('rT0').value,'1.45');
+assert.strictEqual(typing.shadowRoot.getElementById('rT1').value,'1.25');
+const changed=relativeHass('entry-abc');
+changed.states['sensor.test'].attributes.source_selection.house18.relative_heat_ratio={...rr,allowed_ratios:[1.45,1.3,1.0]};
+typing.hass=changed;
+assert.strictEqual(typing.shadowRoot.getElementById('rT0').value,'1.45');
+assert.strictEqual(typing.shadowRoot.getElementById('rT1').value,'1.3');
+console.log('typed ratio values survive state updates');

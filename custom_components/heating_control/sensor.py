@@ -92,6 +92,11 @@ class HeatingControlSensor(CoordinatorEntity, SensorEntity):
 class DecisionDiagnosticsSensor(HeatingControlSensor):
     """Sensor for decision diagnostics."""
 
+    # Live attributes stay complete; only the recorder skips these (13 KB a minute).
+    _unrecorded_attributes = frozenset(
+        {"source_selection", "thermal_costs", "now_time", "last_update_duration"}
+    )
+
     def __init__(
         self, coordinator: HeatingControlCoordinator, entry: ConfigEntry
     ) -> None:

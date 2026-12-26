@@ -553,6 +553,31 @@ class HeatingControlOptionsFlow(EconomicsFlowMixin, config_entries.OptionsFlow):
         self._device_off_temperatures: dict[str, float] = {}
         # Index of the schedule currently being edited (if any)
         self._active_schedule_index: int | None = None
+        # Switch positions when the flow read them: only differences made inside
+        # the flow may overwrite switches that were used in the meantime.
+        self._master_at_start: bool | None = None
+        self._schedules_loaded = False
+        self._enabled_at_start: dict[str, bool] = {}
+
+    def _keep_live_switches(self, config_data, live) -> dict[str, Any]:
+        """Do not undo dashboard switches that changed while the flow was open."""
+        config_data.pop("disabled_devices", None)  # not editable in this flow
+        if "disabled_devices" in live:
+            config_data["disabled_devices"] = list(live["disabled_devices"])
+        if (self._master_at_start is not None
+                and config_data.get(CONF_AUTO_HEATING_ENABLED, True) == self._master_at_start):
+            config_data[CONF_AUTO_HEATING_ENABLED] = live.get(CONF_AUTO_HEATING_ENABLED, True)
+        live_enabled = {s.get(CONF_SCHEDULE_ID): s.get(CONF_SCHEDULE_ENABLED, True)
+                        for s in live.get(CONF_SCHEDULES, [])}
+        schedules = []
+        for schedule in config_data[CONF_SCHEDULES]:
+            key, enabled = schedule.get(CONF_SCHEDULE_ID), schedule.get(CONF_SCHEDULE_ENABLED, True)
+            if (key is not None and key in live_enabled and live_enabled[key] != enabled
+                    and self._enabled_at_start.get(key) == enabled):
+                schedule = {**schedule, CONF_SCHEDULE_ENABLED: live_enabled[key]}
+            schedules.append(schedule)
+        config_data[CONF_SCHEDULES] = schedules
+        return config_data
 
     def _build_schedule_options(self) -> list[dict[str, str]]:
         """Build schedule selector options for edit/delete operations."""
@@ -590,6 +615,9 @@ class HeatingControlOptionsFlow(EconomicsFlowMixin, config_entries.OptionsFlow):
             if config_entry is not None
             else {}
         )
+
+        if self._master_at_start is None:
+            self._master_at_start = current_config.get(CONF_AUTO_HEATING_ENABLED, True)
 
         if user_input is not None:
             threshold_error = _validate_outdoor_temp_thresholds(user_input)
@@ -788,8 +816,14 @@ class HeatingControlOptionsFlow(EconomicsFlowMixin, config_entries.OptionsFlow):
             else {}
         )
 
-        if not self._pending_schedules:
-            self._pending_schedules = list(current_config.get(CONF_SCHEDULES, []))
+        if not self._schedules_loaded:
+            # Once only: an empty list later means that all were deleted.
+            self._schedules_loaded = True
+            if not self._pending_schedules:
+                self._pending_schedules = list(current_config.get(CONF_SCHEDULES, []))
+                self._enabled_at_start = {
+                    s.get(CONF_SCHEDULE_ID): s.get(CONF_SCHEDULE_ENABLED, True)
+                    for s in self._pending_schedules}
 
         if user_input is not None:
             action = user_input.get("action")
@@ -809,6 +843,7 @@ class HeatingControlOptionsFlow(EconomicsFlowMixin, config_entries.OptionsFlow):
                     CONF_DEVICE_OFF_TEMPERATURES: self._device_off_temperatures,
                     CONF_SCHEDULES: self._pending_schedules,
                 }
+                config_data = self._keep_live_switches(config_data, current_config)
                 return self.async_create_entry(title="", data=config_data)
 
         schedule_list = "Schedules:\n\n"
@@ -1092,10 +1127,12 @@ class HeatingControlOptionsFlow(EconomicsFlowMixin, config_entries.OptionsFlow):
                         mode=selector.SelectSelectorMode.DROPDOWN,
                     )
                 ),
-                vol.Optional(
+                (vol.Optional(CONF_SCHEDULE_AWAY_TEMPERATURE)
+                 if current_schedule.get(CONF_SCHEDULE_AWAY_TEMPERATURE) is None
+                 else vol.Optional(
                     CONF_SCHEDULE_AWAY_TEMPERATURE,
                     default=current_schedule.get(CONF_SCHEDULE_AWAY_TEMPERATURE)
-                ): selector.NumberSelector(
+                )): selector.NumberSelector(
                     selector.NumberSelectorConfig(
                         min=TEMPERATURE_MIN, max=TEMPERATURE_MAX, step=TEMPERATURE_STEP, unit_of_measurement="°C"
                     )
@@ -1175,6 +1212,7 @@ class HeatingControlOptionsFlow(EconomicsFlowMixin, config_entries.OptionsFlow):
         return self.async_show_form(
             step_id="edit_schedule",
             data_schema=data_schema,
+            errors=errors,
             description_placeholders={
                 "info": schedule_info
             }

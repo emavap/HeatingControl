@@ -67,7 +67,7 @@ set_relative_heat_ratio:
       selector:
         select:
           options:
-            - off
+            - "off"
             - active
     zone_groups:
       selector:

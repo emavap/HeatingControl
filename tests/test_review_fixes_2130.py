@@ -1,0 +1,336 @@
+"""Regression tests for the 2.12.2 review findings; each fails on 2.12.2."""
+import asyncio
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from custom_components.heating_control import coordinator as coordinator_module
+from custom_components.heating_control.controller import ClimateController
+from custom_components.heating_control.house18 import GAS, ROOMS
+from custom_components.heating_control.models import DeviceDecision
+from tests.conftest import DummyHass, DummyState
+from tests.test_calculate_heating_state import freeze_time, make_coordinator
+from tests.test_house18 import B, L, W, configuration, cycle, info, runtime, target  # noqa: F401
+
+COMPONENT = Path(coordinator_module.__file__).parent
+
+
+async def minutes(rt, count):
+    """Advance a minute at a time with fresh inputs."""
+    c, _, now = rt
+    for _ in range(count):
+        for e in ('sensor.gas_price', 'sensor.elec', 'sensor.weather'):
+            c.hass.states.get(e).last_updated = datetime.fromtimestamp(now['t'] + 59, timezone.utc)
+        await cycle(rt, 60)
+
+
+def fail_with(devices, entity, error):
+    """Service calls for one entity raise until the returned dict is emptied."""
+    broken, real = {entity: error}, devices.async_call
+
+    async def call(domain, service, data, blocking=False):
+        if data['entity_id'] in broken:
+            devices.calls.append((service, data['entity_id'], None, data.get('temperature')))
+            raise broken[data['entity_id']]
+        await real(domain, service, data, blocking)
+    devices.async_call = call
+    return broken
+
+
+# 1 -- lost commands
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', ['refused', 'timeout'])
+async def test_failed_gas_command_is_sent_again_until_it_lands(runtime, error):
+    from homeassistant.exceptions import HomeAssistantError
+    c, devices, _ = runtime
+    broken = fail_with(devices, GAS, asyncio.TimeoutError() if error == 'timeout' else HomeAssistantError('x'))
+    await cycle(runtime)
+    assert target(runtime, GAS) == ('heat', 10)
+    assert any(GAS in i for i in c._control_issues)
+    broken.clear()
+    await minutes(runtime, 6)
+    assert target(runtime, GAS) == ('heat', 19)
+    await minutes(runtime, 1)
+    assert not any(GAS in i for i in c._control_issues)
+
+
+@pytest.mark.asyncio
+async def test_resend_rate_is_five_minutes(runtime):
+    c, devices, _ = runtime
+    fail_with(devices, GAS, asyncio.TimeoutError())
+    await cycle(runtime)
+    devices.calls.clear()
+    await minutes(runtime, 20)
+    assert len([x for x in devices.calls if x[1] == GAS and x[0] == 'set_temperature']) == 4
+
+
+@pytest.mark.asyncio
+async def test_unavailable_device_gets_its_command_when_it_returns(runtime):
+    c, devices, _ = runtime
+    c.hass.states.set(W, DummyState('unavailable', {'temperature': 17, 'hvac_modes': ['heat', 'off']}))
+    await cycle(runtime)
+    await minutes(runtime, 3)
+    c.hass.states.set(W, DummyState('heat', {'temperature': 17, 'hvac_modes': ['heat', 'off']}))
+    await minutes(runtime, 1)
+    assert target(runtime, W) == ('heat', 20)
+
+
+@pytest.mark.asyncio
+async def test_accepted_but_lost_command_is_sent_again(runtime):
+    c, devices, _ = runtime
+    c.hass.async_create_task = lambda coro: asyncio.get_running_loop().create_task(coro)
+    c.async_request_refresh = AsyncMock()
+    devices.follow = 'never'
+    await cycle(runtime)
+    while c._controller._verification_tasks:
+        await asyncio.gather(*c._controller._verification_tasks)
+    devices.follow = 'now'
+    await minutes(runtime, 6)
+    assert target(runtime, GAS) == ('heat', 19)
+
+
+@pytest.mark.asyncio
+async def test_manual_change_after_a_failure_stands(runtime):
+    c, devices, _ = runtime
+    broken = fail_with(devices, W, asyncio.TimeoutError())
+    c.hass.states.get(W).attributes['temperature'] = 17
+    await cycle(runtime)
+    broken.clear()
+    c.hass.states.get(W).attributes['temperature'] = 21.5  # by hand
+    devices.calls.clear()
+    await minutes(runtime, 30)
+    assert target(runtime, W) == ('heat', 21.5)
+    assert not [x for x in devices.calls if x[1] == W]
+
+
+@pytest.mark.asyncio
+async def test_manual_change_after_success_stands(runtime):
+    c, devices, _ = runtime
+    await cycle(runtime)
+    c.hass.states.get(W).attributes['temperature'] = 22
+    await minutes(runtime, 30)
+    assert target(runtime, W) == ('heat', 22)
+
+
+# 2 -- cycle timeout
+
+@pytest.mark.asyncio
+async def test_source_switch_survives_a_cycle_timeout(runtime):
+    c, devices, _ = runtime
+    await cycle(runtime)
+    await cycle(runtime, 1)
+    c.hass.states.get('sensor.elec').state = '.01'
+    await cycle(runtime, 1)
+    real = c._controller.async_apply
+    c._controller.async_apply = AsyncMock(side_effect=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        await cycle(runtime, 61)
+    c._controller.async_apply = real
+    await cycle(runtime, 1)
+    assert info(runtime)['selected_source'] == 'electric'
+    assert target(runtime, L) == ('heat', 19)
+
+
+@pytest.mark.asyncio
+async def test_timeout_restores_forced_update_and_status_recovers(monkeypatch):
+    from homeassistant.helpers.update_coordinator import UpdateFailed
+    monkeypatch.setattr(coordinator_module, 'UPDATE_CYCLE_TIMEOUT', .01)
+    freeze_time(monkeypatch, 12, 0)
+    c = make_coordinator(DummyHass({W: DummyState('off', {})}), {'climate_devices': [W], 'schedules': []})
+    c._last_update_complete = c._last_update_duration = None
+    c._timed_out_devices, c._control_issues, c._unconfirmed_devices = set(), (), ()
+    c._update_cycle_timed_out, c._force_update = False, True
+    real = c._async_apply_control
+    async def hang(*a, **k): await asyncio.sleep(1)
+    c._async_apply_control = hang
+    with pytest.raises(UpdateFailed):
+        await c._async_update_data()
+    assert c._force_update is True
+    c._async_apply_control = real
+    monkeypatch.setattr(coordinator_module, 'UPDATE_CYCLE_TIMEOUT', 5)
+    snap = await c._async_update_data()
+    assert snap.diagnostics.watchdog_status == 'healthy'
+
+
+# 5 -- slow devices outside the source profile
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('lands_at,retries', [(45, 0), (115, 0), (None, 1)])
+async def test_slow_device_is_polled_before_the_retry(monkeypatch, lands_at, retries):
+    hass, clock, calls = DummyHass({W: DummyState('auto', {'temperature': 19, 'hvac_modes': ['auto']})}), [0], []
+    real = asyncio.sleep
+    async def sleep(seconds):
+        clock[0] += seconds
+        if lands_at and clock[0] >= lands_at:
+            hass.states.get(W).attributes['temperature'] = 17
+        await real(0)
+    monkeypatch.setattr(asyncio, 'sleep', sleep)
+    hass.async_create_task = lambda coro: asyncio.get_running_loop().create_task(coro)
+    async def call(domain, service, data, blocking=False): calls.append(service)
+    hass.services.async_call = call
+    ctl = ClimateController(hass, settle_seconds=0, final_settle=0)
+    await ctl.async_apply([DeviceDecision(W, True, (), 'auto', 17, None)])
+    assert calls.count('set_temperature') == 1
+    while ctl._verification_tasks:
+        await asyncio.gather(*ctl._verification_tasks)
+    assert calls.count('set_temperature') == 1 + retries
+    assert bool(ctl.control_issues) is bool(retries)
+
+
+# 6 -- services.yaml
+
+def test_service_mode_options_are_strings():
+    import yaml
+    data = yaml.safe_load((COMPONENT / 'services.yaml').read_text())
+    options = data['set_relative_heat_ratio']['fields']['mode']['selector']['select']['options']
+    assert options == ['off', 'active']
+
+
+# 7 -- room heater that never confirms
+
+@pytest.mark.asyncio
+async def test_unconfirmed_room_ends_double_heating_on_gas(runtime):
+    c, devices, _ = runtime
+    c.config_entry.data['device_economics'][B] = {'heat_source': 'heat_pump', 'cop': 3}
+    next(s for s in c.config_entry.data['schedules'] if s['id'] == 'bath')['temp_condition'] = 'always'
+    await cycle(runtime)
+    real = devices.async_call
+    async def call(domain, service, data, blocking=False):
+        if data['entity_id'] != B:
+            await real(domain, service, data, blocking)
+    devices.async_call = call
+    c.hass.states.get('sensor.elec').state = '.01'
+    both = 0
+    c.hass.states.set(B, DummyState('off', {'temperature': 21, 'hvac_modes': ['heat', 'off']}))
+    for _ in range(12 * 60):
+        await minutes(runtime, 1)
+        both += target(runtime, GAS)[1] == 19 and target(runtime, L)[0] == 'heat'
+    assert both <= 12 * 60 * .25
+    assert target(runtime, GAS)[1] == 19 or target(runtime, L)[0] == 'heat'  # never without heat
+
+
+@pytest.mark.asyncio
+async def test_manual_room_change_after_handover_does_not_start_gas(runtime):
+    c, _, _ = runtime
+    c.hass.states.get('sensor.elec').state = '.01'
+    await cycle(runtime)
+    await minutes(runtime, 2)
+    assert target(runtime, GAS) == ('heat', 10)
+    c.hass.states.get(L).attributes['temperature'] = 23
+    await minutes(runtime, 90)
+    assert info(runtime)['selected_source'] == 'electric' and target(runtime, GAS) == ('heat', 10)
+
+
+# 8 -- outdoor plausibility
+
+@pytest.mark.parametrize('value', ['nan', 'inf', '-51', '61', '999'])
+def test_implausible_outdoor_values_are_a_fault(value):
+    c = make_coordinator(DummyHass({'sensor.out': DummyState(value, {})}), {'outdoor_temp_sensor': 'sensor.out'})
+    c._previous_outdoor_temp_state = 'cold'
+    assert c._get_outdoor_temp_state(c.config) == (None, 'unavailable', 'cold')
+
+
+@pytest.mark.parametrize('value', ['-50', '60', '4.9'])
+def test_plausible_outdoor_values_are_used(value):
+    c = make_coordinator(DummyHass({'sensor.out': DummyState(value, {})}), {'outdoor_temp_sensor': 'sensor.out'})
+    assert c._get_outdoor_temp_state(c.config)[0] == float(value)
+
+
+# 4 + 8 -- options flow
+
+def options_flow(options):
+    from custom_components.heating_control.config_flow import HeatingControlOptionsFlow
+    class Flow(HeatingControlOptionsFlow):
+        config_entry = None
+    flow = Flow()
+    flow.config_entry = flow._config_entry = SimpleNamespace(options=options, data={})
+    return flow
+
+
+def flow_options():
+    return {'climate_devices': [W], 'automatic_heating_enabled': True, 'disabled_devices': [],
+            'device_economics': {}, 'schedules': [
+                {'id': 'a', 'name': 'A', 'enabled': True, 'start_time': '07:00', 'device_entities': [W]},
+                {'id': 'b', 'name': 'B', 'enabled': True, 'start_time': '22:00', 'device_entities': [W]}]}
+
+
+async def until_schedules(flow, master=True):
+    await flow.async_step_init()
+    await flow.async_step_init({'automatic_heating_enabled': master, 'device_trackers': []})
+    flow._selected_climate_entities = [W]
+    await flow.async_step_manage_schedules()
+
+
+@pytest.mark.asyncio
+async def test_done_keeps_switches_changed_during_the_flow():
+    import copy
+    flow = options_flow(flow_options())
+    await until_schedules(flow)
+    live = copy.deepcopy(flow.config_entry.options)
+    live.update(automatic_heating_enabled=False, disabled_devices=[W])
+    live['schedules'][1]['enabled'] = False
+    flow.config_entry.options = live
+    saved = (await flow.async_step_manage_schedules({'action': 'done'}))['data']
+    assert saved['automatic_heating_enabled'] is False and saved['disabled_devices'] == [W]
+    assert [s['enabled'] for s in saved['schedules']] == [True, False]
+
+
+@pytest.mark.asyncio
+async def test_done_keeps_explicit_edits_from_the_flow():
+    flow = options_flow(flow_options())
+    await until_schedules(flow, master=False)
+    flow._pending_schedules[0] = {**flow._pending_schedules[0], 'enabled': False}
+    saved = (await flow.async_step_manage_schedules({'action': 'done'}))['data']
+    assert saved['automatic_heating_enabled'] is False
+    assert [s['enabled'] for s in saved['schedules']] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_deleting_every_schedule_sticks():
+    flow = options_flow(flow_options())
+    await until_schedules(flow)
+    for _ in range(2):
+        await flow.async_step_select_schedule_to_delete({'schedule_index': '0'})
+        await flow.async_step_confirm_delete({'action': 'confirm'})
+    saved = (await flow.async_step_manage_schedules({'action': 'done'}))['data']
+    assert saved['schedules'] == []
+
+
+@pytest.mark.asyncio
+async def test_edit_form_shows_errors_and_allows_no_away_temperature():
+    flow = options_flow(flow_options())
+    await until_schedules(flow)
+    flow._active_schedule_index = 0
+    form = await flow.async_step_edit_schedule()
+    values = form['data_schema']({'name': 'A2', 'device_entities': [W]})
+    assert 'away_temperature' not in values
+    form = await flow.async_step_edit_schedule({**values, 'name': ''})
+    assert form['errors'] == {'name': 'empty_schedule_name'}
+
+
+# 9 -- recorder
+
+def test_bulky_diagnostics_are_not_recorded():
+    from custom_components.heating_control.sensor import DecisionDiagnosticsSensor
+    assert {'source_selection', 'thermal_costs'} <= DecisionDiagnosticsSensor._unrecorded_attributes
+
+
+@pytest.mark.asyncio
+async def test_one_resend_per_cycle_and_gas_first(runtime):
+    c, devices, _ = runtime
+    broken = fail_with(devices, GAS, asyncio.TimeoutError())
+    broken[W] = asyncio.TimeoutError()
+    c.hass.states.get(W).attributes['temperature'] = 17
+    await cycle(runtime)
+    devices.calls.clear()
+    order = []
+    for _ in range(7):
+        await minutes(runtime, 1)
+        order += [{x[1] for x in devices.calls if x[1] in (GAS, W)}]
+        devices.calls.clear()
+    assert [s for s in order if s] == [{GAS}, {W}]
