@@ -561,7 +561,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 pending = list(HOUSE18_MEMBERS & set(actual))
             elif source == 'gas':
                 g = desired.get(HOUSE18_GAS)
-                if g and g.should_be_active and not self._house18_observed(g):
+                if g and g.should_be_active and not self._house18_observed(g) and not (
+                        reason == 'electric_unconfirmed_gas_fallback' and self._house18_gas_covers(g)):
                     # Confirm gas comfort setpoint before removing room heat.
                     pending = [e for e in HOUSE18_MEMBERS if e != HOUSE18_GAS
                                and e in desired and not desired[e].should_be_active]
@@ -571,9 +572,14 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 if rooms and not all(self._house18_observed(d) for d in rooms):
                     # Confirm scheduled rooms before existing gas-frost behavior.
                     pending = [HOUSE18_GAS] if HOUSE18_GAS in desired else []
-            # Double heating: rooms unconfirmed while gas still holds comfort.
+                # Also when gas does not take its frost target. A manual gas change
+                # ends the delivery record, so it never counts as double heating.
+                gas = desired.get(HOUSE18_GAS)
+                gas_refuses = bool(rooms and not pending and gas and not gas.should_be_active
+                                   and self._controller.awaiting_delivery(HOUSE18_GAS))
+            # Double heating: rooms heat or try to while gas still holds comfort.
             self._house18_double_heating = bool(
-                not held and source == 'electric' and pending
+                not held and source == 'electric' and (pending or gas_refuses)
                 and not self._house18_gas_lowered(config))
             for e in pending:
                 decisions[e] = replace(desired[e], hvac_mode=None)
@@ -630,10 +636,20 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         except (AttributeError, TypeError, ValueError):
             return False
 
+    def _house18_gas_covers(self, decision):
+        """Gas shows at least its comfort target, also if it refused a lower one."""
+        state = self.hass.states.get(HOUSE18_GAS)
+        try:
+            return (state.state == decision.hvac_mode and
+                    float(state.attributes.get('temperature')) >= decision.target_temp - .5)
+        except (AttributeError, TypeError, ValueError):
+            return False
+
     def _house18_unconfirmed_guard(self, source, reason, next_state, now, manual):
         """Bound the time that gas and rooms heat together.
 
-        If a room never confirms, gas may not be lowered, so both would heat on.
+        If a room never confirms, gas may not be lowered; if gas refuses its frost
+        target it stays at comfort. Either way both would heat on.
         After HOUSE18_UNCONFIRMED_LIMIT the safe source (gas, which covers all
         rooms) takes over for HOUSE18_UNCONFIRMED_PAUSE; then electric may retry.
         A completed handover never triggers this, so later manual room changes
@@ -651,7 +667,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 since = self._house18_double_since = now
             if now - since < HOUSE18_UNCONFIRMED_LIMIT:
                 return source, reason, next_state
-            _LOGGER.warning("Room heating stayed unconfirmed; gas takes over for a while")
+            _LOGGER.warning("Gas and rooms kept heating together; gas takes over for a while")
             self._house18_pause_until = now + HOUSE18_UNCONFIRMED_PAUSE
             self._house18_double_since = None
         saved = self._house18_state or {}

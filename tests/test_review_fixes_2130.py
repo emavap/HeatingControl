@@ -28,6 +28,14 @@ async def minutes(rt, count):
         await cycle(rt, 60)
 
 
+async def settle(controller):
+    """Wait for verification tasks; always yields, even if they are already done."""
+    while controller._verification_tasks:
+        turn = asyncio.get_running_loop().create_future()
+        asyncio.get_running_loop().call_soon(turn.set_result, None)
+        await turn
+
+
 def fail_with(devices, entity, error):
     """Service calls for one entity raise until the returned dict is emptied."""
     broken, real = {entity: error}, devices.async_call
@@ -92,8 +100,7 @@ async def test_accepted_but_lost_command_is_sent_again(runtime):
     c.async_request_refresh = AsyncMock()
     devices.follow = 'never'
     await cycle(runtime)
-    while c._controller._verification_tasks:
-        await asyncio.gather(*c._controller._verification_tasks)
+    await settle(c._controller)
     devices.follow = 'now'
     await minutes(runtime, 6)
     assert target(runtime, GAS) == ('heat', 19)
@@ -181,8 +188,7 @@ async def test_slow_device_is_polled_before_the_retry(monkeypatch, lands_at, ret
     ctl = ClimateController(hass, settle_seconds=0, final_settle=0)
     await ctl.async_apply([DeviceDecision(W, True, (), 'auto', 17, None)])
     assert calls.count('set_temperature') == 1
-    while ctl._verification_tasks:
-        await asyncio.gather(*ctl._verification_tasks)
+    await settle(ctl)
     assert calls.count('set_temperature') == 1 + retries
     assert bool(ctl.control_issues) is bool(retries)
 
@@ -339,3 +345,125 @@ async def test_one_resend_per_cycle_and_gas_first(runtime):
         order += [{x[1] for x in devices.calls if x[1] in (GAS, W)}]
         devices.calls.clear()
     assert [s for s in order if s] == [{GAS}, {W}]
+
+
+# -- final review of 58956d8 ----------------------------------------------------
+
+async def _verify_run(monkeypatch, entity, before, wanted, on_sleep=None):
+    """Send one command to a device that never follows; returns (controller, sent)."""
+    hass, clock, sent = DummyHass({entity: DummyState(*before)}), [0], []
+    real = asyncio.sleep
+    async def sleep(seconds):
+        clock[0] += seconds
+        if on_sleep:
+            on_sleep(clock[0], hass.states.get(entity))
+        await real(0)
+    monkeypatch.setattr(asyncio, 'sleep', sleep)
+    hass.async_create_task = lambda coro: asyncio.get_running_loop().create_task(coro)
+    async def call(domain, service, data, blocking=False): sent.append((clock[0], service))
+    hass.services.async_call = call
+    ctl = ClimateController(hass, settle_seconds=0, final_settle=0)
+    await ctl.async_apply([DeviceDecision(entity, True, (), *wanted, None)])
+    await settle(ctl)
+    return ctl, sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('entity,retry_at', [(GAS, 10), (W, 120)])
+async def test_profile_members_are_retried_after_ten_seconds(monkeypatch, entity, retry_at):
+    _, sent = await _verify_run(monkeypatch, entity, ('heat', {'temperature': 10}), ('heat', 19))
+    assert [t for t, s in sent if s == 'set_temperature'] == [0, retry_at]
+
+
+@pytest.mark.asyncio
+async def test_remembered_setpoint_after_a_mode_change_is_not_manual(monkeypatch):
+    def wake(now, state):
+        state.state, state.attributes['temperature'] = 'heat', 23
+    ctl, sent = await _verify_run(monkeypatch, L, ('off', {'temperature': 17}), ('heat', 19), wake)
+    assert [s for _, s in sent].count('set_temperature') == 2 and ctl.awaiting_delivery(L)
+
+
+@pytest.mark.asyncio
+async def test_new_target_replaces_an_undelivered_one():
+    hass = DummyHass({W: DummyState('heat', {'temperature': 15})})
+    ctl = ClimateController(hass, settle_seconds=0, final_settle=0)
+    ctl._note_undelivered(W, ('heat', 19), ('heat', 15))
+    await ctl.async_apply([DeviceDecision(W, True, (), 'heat', 17, None)])
+    assert not ctl.awaiting_delivery(W)
+
+
+def _gas_refuses_frost(devices):
+    real = devices.async_call
+    async def call(domain, service, data, blocking=False):
+        if data['entity_id'] == GAS and data.get('temperature') == 10:
+            devices.calls.append((service, GAS, None, 10))
+            raise asyncio.TimeoutError
+        await real(domain, service, data, blocking)
+    devices.async_call = call
+    return lambda: setattr(devices, 'async_call', real)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('night', [False, True])
+async def test_gas_refusing_its_setback_is_bounded(runtime, monkeypatch, night):
+    c, devices, _ = runtime
+    await cycle(runtime)
+    await minutes(runtime, 1)
+    restore = _gas_refuses_frost(devices)
+    c.hass.states.get('sensor.elec').state = '.01'
+    if night:
+        await minutes(runtime, 5)
+        freeze_time(monkeypatch, 23, 30)
+        real = devices.async_call
+        async def call(domain, service, data, blocking=False):
+            if data['entity_id'] == GAS:
+                raise asyncio.TimeoutError
+            await real(domain, service, data, blocking)
+        devices.async_call = call  # gas now refuses 10 and its night target 17
+    both = 0
+    for _ in range(12 * 60):
+        await minutes(runtime, 1)
+        both += target(runtime, L)[0] == 'heat'
+        assert target(runtime, GAS)[1] == 19
+    assert 0 < both <= 12 * 60 * .25
+    if not night:
+        restore()
+        await minutes(runtime, 180)
+        assert info(runtime)['selected_source'] == 'electric' and target(runtime, GAS) == ('heat', 10)
+
+
+@pytest.mark.asyncio
+async def test_manual_gas_change_while_electric_stands(runtime):
+    c, devices, _ = runtime
+    c.hass.states.get('sensor.elec').state = '.01'
+    await cycle(runtime)
+    await minutes(runtime, 2)
+    c.hass.states.get(GAS).attributes['temperature'] = 20
+    await minutes(runtime, 120)
+    assert info(runtime)['selected_source'] == 'electric' and target(runtime, GAS) == ('heat', 20)
+
+
+@pytest.mark.asyncio
+async def test_manual_hold_stops_the_double_heating_timer(runtime):
+    c, devices, now = runtime
+    await cycle(runtime)
+    await minutes(runtime, 1)
+    _gas_refuses_frost(devices)
+    c.hass.states.get('sensor.elec').state = '.01'
+    await minutes(runtime, 5)
+    while now['t'] - c._house18_double_since < 29 * 60:
+        await minutes(runtime, 1)
+    assert info(runtime)['selected_source'] == 'electric'
+    c._house_state = {'confirmed_manual': {L: now['t'] + 1200}}
+    await minutes(runtime, 21)
+    assert info(runtime)['selected_source'] == 'electric'
+
+
+@pytest.mark.asyncio
+async def test_manual_change_before_the_retry_is_not_overwritten(monkeypatch):
+    def by_hand(now, state):
+        if now >= 30:
+            state.attributes['temperature'] = 21
+    ctl, sent = await _verify_run(monkeypatch, W, ('heat', {'temperature': 19}), ('heat', 16), by_hand)
+    assert [s for _, s in sent].count('set_temperature') == 1
+    assert not ctl.awaiting_delivery(W) and ctl.control_issues == ()

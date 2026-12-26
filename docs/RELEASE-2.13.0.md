@@ -46,7 +46,7 @@ cooling and stop the economics), and do not enter its floor as an off temperatur
 
 1. Lost commands are no longer abandoned. A refused, timed-out, unseen or
    missed (device unavailable) command is sent again with the current decision:
-   as soon as the device returns, otherwise every 5 minutes for an hour and then
+   as soon as the device returns (nothing is sent if it already shows the target), otherwise every 5 minutes for an hour and then
    every 30 minutes. One device per cycle, gas first. It stops once the device
    shows the command or was changed by hand. Timeouts are listed as an issue.
 2. A cycle timeout no longer loses a source switch or a forced update, and the
@@ -55,7 +55,7 @@ cooling and stop the economics), and do not enter its floor as an off temperatur
    used while it was open, unless the flow itself changed them.
 4. Devices outside the profile are checked every 10 seconds for up to 120 seconds
    before a retry. Profile members keep their single check after 10 seconds.
-5. If a room never confirms, gas and rooms heat together for at most 30 minutes.
+5. If a room never confirms, or gas refuses its frost target, gas and rooms heat together for at most 30 minutes.
    Then gas takes over for 2 hours before electric is tried again
    (`electric_unconfirmed_gas_fallback`). A manual room change after a finished
    handover does not trigger this.
@@ -81,7 +81,7 @@ shown, except on the page "Energy prices and source selection":
 |---|---|
 | Let selected heating devices follow the source decision | on |
 | Heating devices that follow | `climate.house16_thermostat` |
-| Lowest target while electric is chosen (°C) | 17 |
+| Lowest target while electric is chosen (°C) | **16** (the form shows 17; change it) |
 
 Pages: `init` → `select_devices` → `economic_prices` → `gas_conversion` →
 `device_economics` (one per device) → `configure_device_off_temps` →
@@ -93,7 +93,7 @@ API clients submit each page's default and suggested values and add on
 ```json
 {"follow_source_enabled": true,
  "follow_source_devices": ["climate.house16_thermostat"],
- "follow_source_floor": 17.0}
+ "follow_source_floor": 16.0}
 ```
 
 ## Before/after check
@@ -107,6 +107,9 @@ diff <(jq -S "$sel" before.json) <(jq -S "$sel" after.json)
 ```
 
 Expected: only the three `follow_source_*` keys. Any other line: stop and undo.
+With a floor of 16 the expected House 16 targets while electric are 16 at home,
+day and night, and unchanged 16/15 when away.
+
 Then compare the setpoints of all climate entities. Only the follower may differ,
 and only while the decision is electric.
 
@@ -115,3 +118,9 @@ and only while the decision is electric.
 1. Quick: same options flow, first field off. The reload restores the schedule.
 2. Full: do step 1, install v2.12.2 through HACS and restart once. 2.12.2 ignores
    the new keys. Its options flow keeps them, so they are harmless.
+
+## Known limit
+
+If somebody returns a slow thermostat to exactly the setpoint it had before a
+command, before that command was seen, this looks like a lost command and it is
+sent again. Any other manual value stands until the next event or restart.

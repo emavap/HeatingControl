@@ -104,5 +104,6 @@ instead of being switched off. Decisions:
   deliberate exception to "one writer": each device still has exactly one writer.
 - Its own dwell for lowering again, because a `legacy` interruption clears the
   profile's dwell. Restoring heat is never delayed.
+- Marco set the House16 floor to 16 °C (code default stays 17).
 - Undelivered commands are tracked in the controller and sent again at a bounded
   rate; a manual change ends that.

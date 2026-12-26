@@ -108,6 +108,39 @@ class ClimateController:
         for entity_id in entity_ids:
             self._undelivered.pop(entity_id, None)
 
+    def _judge(self, entity_id, wanted, old, shown) -> tuple[bool, bool]:
+        """Return (delivered, by_hand) for a usable device.
+
+        By hand: it shows something that neither ``old``, the state before the
+        command, nor the command itself explains.
+        """
+        tolerance = self._temp_tolerance(self._hass.states.get(entity_id))
+
+        def same(a, b):
+            return a is not None and b is not None and abs(a - b) <= tolerance
+
+        mode, temperature = wanted
+        delivered = shown[0] == mode and (temperature is None or same(shown[1], temperature))
+        by_hand = not delivered and old is not None and (
+            shown[0] not in (old[0], mode)
+            or None not in (old[1], shown[1], temperature)
+            and not same(shown[1], old[1]) and not same(shown[1], temperature))
+        return delivered, by_hand
+
+    def _changed_by_hand(self, entity_id, wanted, old) -> bool:
+        """True when somebody changed the device while its command was unconfirmed.
+
+        Only judged when the command did not change the mode: a device that
+        switches mode may show its own remembered setpoint for a moment.
+        """
+        shown = self._shown(entity_id)
+        return (shown is not None and old is not None and old[0] == wanted[0]
+                and self._judge(entity_id, wanted, old, shown)[1])
+
+    def awaiting_delivery(self, entity_id) -> bool:
+        """True while a command was sent or missed and the device has not shown it."""
+        return entity_id in self._undelivered or entity_id in self._unconfirmed_devices
+
     def take_due_undelivered(self) -> set[str]:
         """Devices whose lost command must be sent again now.
 
@@ -122,19 +155,7 @@ class ClimateController:
             if shown is None:
                 continue
             if record.wanted is not None:
-                tolerance = self._temp_tolerance(self._hass.states.get(entity_id))
-
-                def same(a, b):
-                    return a is not None and b is not None and abs(a - b) <= tolerance
-
-                mode, temperature = record.wanted
-                delivered = shown[0] == mode and (
-                    temperature is None or same(shown[1], temperature))
-                old = record.seen
-                by_hand = old is not None and (
-                    shown[0] not in (old[0], mode)
-                    or None not in (old[1], shown[1], temperature)
-                    and not same(shown[1], old[1]) and not same(shown[1], temperature))
+                delivered, by_hand = self._judge(entity_id, record.wanted, record.seen, shown)
                 if delivered or by_hand:
                     del self._undelivered[entity_id]
                     if entity_id not in self._unconfirmed_devices:
@@ -226,6 +247,7 @@ class ClimateController:
                     self.clear_history([entity_id])
                 elif kind == "source" and self._shown(entity_id) is not None:
                     if self._already_applied(decision):
+                        self._undelivered.pop(entity_id, None)  # nothing left to deliver
                         continue
                     self._force_refresh_devices.discard(entity_id)
                     self._history[entity_id] = _DeviceCommandState(
@@ -488,6 +510,9 @@ class ClimateController:
             self._note_undelivered(entity_id, None, None)
             return
         seen = self._shown(entity_id)
+        missed = self._undelivered.get(entity_id)
+        if missed is not None and missed.wanted is None:
+            del self._undelivered[entity_id]  # the device is back; this command replaces it
 
         # If device previously timed out, ignore history to force full refresh
         if entity_id in self._force_refresh_devices:
@@ -694,6 +719,7 @@ class ClimateController:
                     effective_temp,
                     target_fan if fan_changed else None,
                     retry_allowed=self._immediate_retry,
+                    before=seen,
                 )
 
         except (ServiceNotFound, HomeAssistantError) as err:
@@ -768,6 +794,7 @@ class ClimateController:
         fan_mode: Optional[str],
         *,
         retry_allowed: bool = True,
+        before: Optional[tuple] = None,
     ) -> None:
         """Schedule non-blocking feedback verification for a successful command."""
         if self._retired or not hasattr(self._hass, "async_create_task"):
@@ -783,6 +810,7 @@ class ClimateController:
                 fan_mode,
                 retry_allowed=retry_allowed,
                 generation=generation,
+                before=before,
             )
         )
 
@@ -799,6 +827,7 @@ class ClimateController:
         *,
         retry_allowed: bool,
         generation: int,
+        before: Optional[tuple] = None,
     ) -> None:
         """Check asynchronously that a device reflected its requested state once."""
         polls = 1 if entity_id in PROFILE_MEMBERS else SLOW_DEVICE_POLLS
@@ -808,17 +837,30 @@ class ClimateController:
             async with lock:
                 if self._retired or self._observation_generations.get(entity_id) != generation:
                     return
+                if self._changed_by_hand(entity_id, (hvac_mode, temperature), before):
+                    # A manual change stands until the next event or restart.
+                    _LOGGER.info("%s was changed by hand; not sending the command again", entity_id)
+                    self._unconfirmed_devices.discard(entity_id)
+                    self._undelivered.pop(entity_id, None)
+                    self._control_issues.pop(entity_id, None)
+                    self._notify_status_changed()
+                    return
                 if remaining and not self._observed_decision(
                     DeviceDecision(entity_id, True, (), hvac_mode, temperature, None)
                 ):
                     continue  # slow device: look again; other devices are not held up
                 await self._async_verify_locked(entity_id, hvac_mode, temperature, fan_mode,
-                                                retry_allowed=retry_allowed, generation=generation)
+                                                retry_allowed=retry_allowed, generation=generation,
+                                                before=before)
                 return
 
-    async def _async_verify_locked(self, entity_id, hvac_mode, temperature, fan_mode, *, retry_allowed, generation):
+    async def _async_verify_locked(self, entity_id, hvac_mode, temperature, fan_mode, *, retry_allowed, generation,
+                                   before=None):
         if self._retired or self._observation_generations.get(entity_id) != generation:
             return
+        # What the device showed before the command, so that a change by hand between
+        # now and the resend is recognised. After a mode change that is ambiguous.
+        old = before if before is not None and before[0] == hvac_mode else self._shown(entity_id)
         state = self._hass.states.get(entity_id)
         observed_temperature = state.attributes.get("temperature") if state else None
         observed_fan_mode = state.attributes.get("fan_mode") if state else None
@@ -851,7 +893,7 @@ class ClimateController:
             self._control_issues[entity_id] = (
                 "command was not observed after retry" if self._immediate_retry
                 else "command was not observed; sending again later")
-            self._note_undelivered(entity_id, (hvac_mode, temperature), self._shown(entity_id))
+            self._note_undelivered(entity_id, (hvac_mode, temperature), old)
             _LOGGER.warning("Climate command for %s was not observed after retry", entity_id)
             self._notify_status_changed()
             return
@@ -888,7 +930,7 @@ class ClimateController:
         except (ServiceNotFound, HomeAssistantError) as err:
             _LOGGER.warning("Climate retry for %s failed: %s", entity_id, err)
             self._control_issues[entity_id] = f"retry service call failed: {err}"
-            self._note_undelivered(entity_id, (hvac_mode, temperature), self._shown(entity_id))
+            self._note_undelivered(entity_id, (hvac_mode, temperature), old)
             self._notify_status_changed()
             return
         if self._observation_generations.get(entity_id) != generation:
@@ -900,10 +942,11 @@ class ClimateController:
                 temperature,
                 fan_mode,
                 retry_allowed=False,
+                before=before,
             )
         else:
             self._control_issues[entity_id] = "retry service call failed"
-            self._note_undelivered(entity_id, (hvac_mode, temperature), self._shown(entity_id))
+            self._note_undelivered(entity_id, (hvac_mode, temperature), old)
         self._notify_status_changed()
 
     def _update_device_history(

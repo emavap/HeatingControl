@@ -788,3 +788,78 @@ async def test_waiting_event_is_not_weakened_by_a_later_update(rig):
     gate.set()
     await r.drain()
     assert r.target() == 17
+
+
+# -- final review of 58956d8 ----------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('event', ['restart', 'presence'])
+async def test_return_at_target_closes_the_record(rig, event):
+    r = rig(**{fs.FLOOR_KEY: 16.0})
+    await r.electric()
+    assert r.target() == 16
+    r.hass.states.get(W).state = 'unavailable'
+    if event == 'restart':
+        r.start()
+    else:
+        r.hass.states.get('device_tracker.home').state = 'not_home'  # away target is 16 too
+    await r.cycle()
+    r.hass.states.get(W).state = 'auto'
+    await r.run(10)
+    r.sent()
+    r.manual(20)
+    await r.run(60)
+    assert r.target() == 20 and r.sent() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('seconds', [15, 60, 110])
+async def test_manual_change_during_a_slow_command_stands(rig, monkeypatch, seconds):
+    r = rig(**{fs.FLOOR_KEY: 16.0})
+    await r.cycle()
+    r.devices.mode[W] = 'slow'
+    await r.run(29)
+    clock, real = [0], asyncio.sleep
+    async def sleep(s, *a):
+        clock[0] += s
+        if clock[0] >= seconds and r.devices.of(W) and r.target() == 19:
+            r.manual(21)
+        await real(0)
+    r.sent()
+    r.prices(elec=.10)
+    r.c._house18_state = {}
+    monkeypatch.setattr(asyncio, 'sleep', sleep)
+    await r.cycle()
+    assert r.source == 'electric' and r.target() == 21
+    assert not any(W in i for i in r.c._control_issues)
+    await r.run(120)
+    assert r.target() == 21 and r.sent() == [('set_temperature', 16.0)]
+
+
+@pytest.mark.asyncio
+async def test_normal_controller_never_resends_to_a_follower(rig):
+    r = rig()
+    await r.electric()
+    r.c._controller._note_undelivered(W, None, None)  # left over from a planning error
+    r.sent()
+    await r.run(5)
+    assert r.sent() == []
+
+
+@pytest.mark.asyncio
+async def test_hanging_resend_is_not_queued_twice(rig):
+    r = rig()
+    await r.electric()
+    r.devices.mode[W] = 'refuse'
+    r.prices(weather=4)
+    await r.cycle()
+    r.devices.mode[W] = 'slow'
+    gate = r.devices.gate[W] = asyncio.Event()
+    r.sent()
+    for _ in range(9):
+        await r.cycle(drain=False)
+        await asyncio.sleep(0)
+    gate.set()
+    del r.devices.gate[W]
+    await r.c._follower_lane.async_drain()
+    assert [c for c in r.sent() if c[0] == 'set_temperature'] == [('set_temperature', 19.0)]
