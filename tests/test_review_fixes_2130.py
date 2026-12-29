@@ -84,7 +84,8 @@ async def test_resend_rate_is_five_minutes(runtime):
     await cycle(runtime)
     devices.calls.clear()
     await minutes(runtime, 20)
-    assert len([x for x in devices.calls if x[1] == GAS and x[0] == 'set_temperature']) == 4
+    # A device that does not answer the first call gets no second one (2.13.1).
+    assert [x[0] for x in devices.calls if x[1] == GAS] == ['set_hvac_mode'] * 4
 
 
 @pytest.mark.asyncio

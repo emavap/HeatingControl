@@ -96,6 +96,10 @@ class ClimateController:
         return state.state, temperature
 
     def _note_undelivered(self, entity_id, wanted, seen) -> None:
+        if wanted is None:
+            # The next command must really go out. The one before the outage may
+            # be equal to it, but says nothing about what the device shows now.
+            self._history.pop(entity_id, None)
         previous = self._undelivered.get(entity_id)
         attempts = 1
         if previous is not None and previous.wanted == wanted:
@@ -172,8 +176,13 @@ class ClimateController:
 
     @property
     def control_issues(self) -> tuple[str, ...]:
-        """Return current per-device validation and observed-state issues."""
-        return tuple(f"{entity_id}: {issue}" for entity_id, issue in sorted(self._control_issues.items()))
+        """Return current per-device validation and observed-state issues.
+
+        An unavailable device with a waiting command is left out: it is switched
+        off or out of reach, and gets the command when it returns.
+        """
+        return tuple(f"{entity_id}: {issue}" for entity_id, issue in sorted(self._control_issues.items())
+                     if entity_id not in self._undelivered or self._shown(entity_id) is not None)
 
     @property
     def unconfirmed_devices(self) -> tuple[str, ...]:
@@ -644,7 +653,10 @@ class ClimateController:
                     await asyncio.sleep(self._settle_seconds)
 
             # --- Temperature ---
-            if temp_changed and (should_be_on or use_off_temperature):
+            # A device that does not answer gets no further calls now: each would
+            # wait for its own timeout and hold up the other devices.
+            if (temp_changed and (should_be_on or use_off_temperature)
+                    and entity_id not in self._timed_out_devices):
                 if use_off_temperature:
                     log_msg = (
                         f"Setting {entity_id} off-temperature to {off_temperature:.1f}°C"
@@ -661,7 +673,7 @@ class ClimateController:
                 )
 
             # --- Fan mode ---
-            if fan_changed:
+            if fan_changed and entity_id not in self._timed_out_devices:
                 fan_modes = state.attributes.get("fan_modes", [])
                 if fan_modes and target_fan in fan_modes:
                     fan_succeeded = await self._send_climate_command(
