@@ -74,7 +74,7 @@ def feed(bench):
     """Publish the current world just before an update cycle."""
     world = bench.world
     unit = {'unit_of_measurement': 'EUR/kWh', 'scope': 'variable_all_in'}
-    for entity, value in ((ELEC, world['elec']), (GASPRICE, .126183)):
+    for entity, value in ((ELEC, world['elec']), (GASPRICE, .12)):
         bench.set(entity, 'unavailable' if value is None else value, dict(unit))
     if world['outdoor'] is None:
         bench.set(OUTDOOR, 'unavailable')

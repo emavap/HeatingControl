@@ -60,13 +60,15 @@ class State:
 
 class Device:
     """A climate device. ``fault``: None, offline, deaf (accepts, ignores),
-    refuse (raises), hang (never answers)."""
+    refuse (raises), hang (never answers). ``hanging`` lists single services that
+    never answer while the others work; with ``lands`` they still take effect."""
 
     def __init__(self, entity, state, temperature, modes, low=5, high=30, step=.5, delay=2.0, fans=()):
         self.entity, self.state, self.temperature = entity, state, temperature
         self.modes, self.low, self.high, self.step = list(modes), low, high, step
         self.delay, self.fans, self.fan = delay, list(fans), (fans[0] if fans else None)
         self.fault = None
+        self.hanging, self.lands = (), False
 
     def attributes(self):
         result = {'hvac_modes': self.modes, 'min_temp': self.low, 'max_temp': self.high,
@@ -117,8 +119,11 @@ class Bench:
             raise HomeAssistantError('refused')
         if device.fault == 'hang':
             await asyncio.sleep(3600)
-        if device.fault != 'deaf':
+        hangs = service in device.hanging
+        if device.fault != 'deaf' and (device.lands or not hangs):
             self.loop.call_later(device.delay, self._land, device, service, value)
+        if hangs:
+            await asyncio.sleep(3600)
 
     def _land(self, device, service, value):
         if device.fault == 'offline':

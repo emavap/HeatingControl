@@ -50,6 +50,7 @@ class _Undelivered:
     seen: Optional[tuple]  # what the device showed before the command
     due: float
     attempts: int = 0
+    fan: Optional[str] = None  # a fan mode that was not sent yet
 
 
 class ClimateController:
@@ -75,6 +76,7 @@ class ClimateController:
         self._verification_tasks = set()
         self._history: Dict[str, _DeviceCommandState] = {}
         self._timed_out_devices: set[str] = set()  # Use set to prevent duplicates
+        self._devices_waiting = False  # several devices share the current update cycle
         self._force_refresh_devices: set[str] = set()  # Devices that need history ignored
         self._control_issues: dict[str, str] = {}
         self._unconfirmed_devices: set[str] = set()
@@ -95,7 +97,7 @@ class ClimateController:
             temperature = None
         return state.state, temperature
 
-    def _note_undelivered(self, entity_id, wanted, seen) -> None:
+    def _note_undelivered(self, entity_id, wanted, seen, fan=None) -> None:
         if wanted is None:
             # The next command must really go out. The one before the outage may
             # be equal to it, but says nothing about what the device shows now.
@@ -106,7 +108,7 @@ class ClimateController:
             attempts, seen = previous.attempts + 1, previous.seen or seen
         delay = RESEND_SECONDS if attempts <= RESEND_FAST_ATTEMPTS else RESEND_SLOW_SECONDS
         self._undelivered[entity_id] = _Undelivered(
-            wanted, seen, 0 if wanted is None else time.time() + delay, attempts)
+            wanted, seen, 0 if wanted is None else time.time() + delay, attempts, fan)
 
     def note_missed(self, entity_id) -> None:
         """Have the current decision sent again at the next opportunity."""
@@ -165,6 +167,9 @@ class ClimateController:
                 continue
             if record.wanted is not None:
                 delivered, by_hand = self._judge(entity_id, record.wanted, record.seen, shown)
+                if delivered and record.fan is not None:
+                    state = self._hass.states.get(entity_id)
+                    delivered = state.attributes.get("fan_mode") == record.fan
                 if delivered or by_hand:
                     del self._undelivered[entity_id]
                     if entity_id not in self._unconfirmed_devices:
@@ -344,8 +349,12 @@ class ClimateController:
             del self._history[device_id]
             _LOGGER.debug("Cleaned up history for removed device: %s", device_id)
 
-        for decision in decisions_list:
-            await self._apply_device(decision)
+        self._devices_waiting = len(decisions_list) > 1
+        try:
+            for decision in decisions_list:
+                await self._apply_device(decision)
+        finally:
+            self._devices_waiting = False
         return list(self._timed_out_devices)
 
     def manually_changed(self, members):
@@ -412,6 +421,7 @@ class ClimateController:
         """
         if self._retired:
             return "failed"
+        self._timed_out_devices.clear()
         phase = handover.get("phase")
         decisions = list(handover["decisions"])
         active = [d for d in decisions if d.should_be_active]
@@ -611,7 +621,11 @@ class ClimateController:
         if record is not None and record.wanted != wanted:
             del self._undelivered[entity_id]
 
-        state_changed = previous_mode != effective_hvac_mode
+        # Sending again: a mode that the device already shows is not repeated, so a
+        # mode call that never answers cannot keep the temperature from being sent.
+        state_changed = previous_mode != effective_hvac_mode and not (
+            entity_id in self._force_refresh_devices
+            and effective_hvac_mode != "off" and seen[0] == effective_hvac_mode)
         temp_changed = (
             effective_temp is not None
             and (previous_temp is None or abs(previous_temp - effective_temp) > TEMPERATURE_EPSILON)
@@ -633,6 +647,19 @@ class ClimateController:
         temp_succeeded = not temp_changed
         fan_succeeded = not fan_changed
 
+        known_silent = entity_id in self._force_refresh_devices
+
+        def give_up(timeouts: int) -> bool:
+            """True when other devices should no longer wait for this one.
+
+            Every unanswered call takes its full timeout. One newly silent device
+            may take two of them; a device that was silent before, or a second one
+            in the same cycle, only one. The resend handles one device at a time
+            and always makes every call.
+            """
+            return self._devices_waiting and timeouts > 0 and (
+                timeouts > 1 or known_silent or self._timed_out_devices != {entity_id})
+
         try:
             # --- HVAC mode ---
             if state_changed:
@@ -653,10 +680,8 @@ class ClimateController:
                     await asyncio.sleep(self._settle_seconds)
 
             # --- Temperature ---
-            # A device that does not answer gets no further calls now: each would
-            # wait for its own timeout and hold up the other devices.
             if (temp_changed and (should_be_on or use_off_temperature)
-                    and entity_id not in self._timed_out_devices):
+                    and not give_up(int(not hvac_mode_succeeded))):
                 if use_off_temperature:
                     log_msg = (
                         f"Setting {entity_id} off-temperature to {off_temperature:.1f}°C"
@@ -673,7 +698,8 @@ class ClimateController:
                 )
 
             # --- Fan mode ---
-            if fan_changed and entity_id not in self._timed_out_devices:
+            fan_skipped = fan_changed and give_up((not hvac_mode_succeeded) + (not temp_succeeded))
+            if fan_changed and not fan_skipped:
                 fan_modes = state.attributes.get("fan_modes", [])
                 if fan_modes and target_fan in fan_modes:
                     fan_succeeded = await self._send_climate_command(
@@ -726,7 +752,9 @@ class ClimateController:
             if (entity_id in self._undelivered or entity_id in self._timed_out_devices
                     or not (hvac_mode_succeeded and temp_succeeded)):
                 # Kept until the device really shows the command.
-                self._note_undelivered(entity_id, wanted, seen)
+                fan = target_fan if fan_skipped and target_fan in (
+                    state.attributes.get("fan_modes") or ()) else None
+                self._note_undelivered(entity_id, wanted, seen, fan)
             if entity_id in self._timed_out_devices:
                 self._control_issues[entity_id] = "service call timed out; sending again later"
             if hvac_mode_succeeded and temp_succeeded and fan_succeeded:

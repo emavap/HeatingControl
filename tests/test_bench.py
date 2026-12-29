@@ -4,7 +4,7 @@ from datetime import timedelta
 import pytest
 
 from bench.engine import GAS, LIVING, MASTER, OFFICE, TZ
-from bench.scenario import DEAR, FLOOR, FROST, SECOND, TIE, Rules, feed, installation
+from bench.scenario import CHEAP, DEAR, FLOOR, FROST, SECOND, TIE, Rules, feed, installation
 
 from custom_components.heating_control.coordinator import HeatingControlCoordinator
 
@@ -46,6 +46,62 @@ def test_two_hanging_aircos_do_not_starve_the_others():
         assert b.devices[LIVING].temperature == 19.0
         assert not b.failures
     play('2026-12-29T06:30', story)
+
+
+def test_three_hanging_aircos_do_not_block_gas_and_updates():
+    async def story(b):
+        await b.minutes(20, feed)
+        for entity in (MASTER, OFFICE, LIVING):
+            b.devices[entity].fault = 'hang'
+        await b.minutes(25, feed)
+        assert len(b.failures) <= 1  # the first cycle learns which devices are silent
+        b.world['elec'] = DEAR
+        await b.minutes(15, feed)
+        assert b.devices[GAS].temperature == 19.0 and len(b.failures) <= 1
+    play('2026-12-29T06:30', story)
+
+
+@pytest.mark.parametrize('lands', [False, True])
+@pytest.mark.parametrize('service', ['set_hvac_mode', 'set_temperature', 'set_fan_mode'])
+def test_one_silent_call_does_not_block_the_others(service, lands):
+    """The night setback while one kind of call never answers."""
+    async def story(b):
+        await b.minutes(45, feed)
+        living = b.devices[LIVING]
+        assert living.temperature == 19.0
+        living.hanging, living.lands, living.fan = (service,), lands, 'low'
+        await b.minutes(20, feed)  # across 22:30
+        assert living.state == 'heat' and not b.failures
+        assert living.temperature == (17.0 if lands or service != 'set_temperature' else 19.0)
+        assert living.fan == ('auto' if lands or service != 'set_fan_mode' else 'low')
+    play('2026-12-28T21:40', story)
+
+
+def test_all_calls_land_without_an_answer():
+    async def story(b):
+        await b.minutes(45, feed)
+        living = b.devices[LIVING]
+        living.hanging, living.lands = ('set_hvac_mode', 'set_temperature', 'set_fan_mode'), True
+        living.fan = 'low'
+        await b.minutes(20, feed)
+        assert (living.state, living.temperature, living.fan) == ('heat', 17.0, 'auto')
+        count = len(b.sent(LIVING))
+        await b.minutes(10, feed)  # before the 23:00 schedule
+        assert len(b.sent(LIVING)) == count and not b.failures and b.issues == ()
+    play('2026-12-28T21:40', story)
+
+
+def test_mode_that_lands_without_an_answer_still_gets_its_temperature():
+    async def story(b):
+        await b.minutes(30, feed)
+        living = b.devices[LIVING]
+        assert living.state == 'off'
+        living.temperature = 20.0  # its own remembered setpoint
+        living.hanging, living.lands = ('set_hvac_mode',), True
+        b.world['elec'] = CHEAP
+        await b.minutes(120, feed)
+        assert (living.state, living.temperature, b.source) == ('heat', 19.0, 'electric')
+    play('2026-12-28T12:00', story, elec=DEAR)
 
 
 @pytest.mark.parametrize('fault', ['deaf', 'refuse', 'hang'])

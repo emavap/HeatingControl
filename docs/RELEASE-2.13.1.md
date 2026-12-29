@@ -10,15 +10,19 @@ choice, schedules, targets, limits or options.
 - **Devices that do not answer no longer hold up the rest.** A device was given up
   to three calls of 30 seconds each. Two such devices made every update exceed its
   time limit: the update was repeated without end, the entities went unavailable
-  and the healthy devices behind them got no commands. Now the first timeout ends
-  the attempt for that device; the normal resend (5 minutes) continues.
+  and the healthy devices behind them got no commands. When several
+  devices share an update, one newly silent device may now cost two timeouts, and
+  a device that was silent before, or a second one, only one. What was skipped
+  goes out with the normal resend (after 5 minutes), one device at a time.
+- **A mode call that never answers does not block the temperature.** When a
+  command is sent again, a mode that the device already shows is not repeated.
 - **No lasting warning for a device that is switched off.** "Command was not
   observed", "timed out" and "failed" are hidden while the device is unavailable
   and its command is waiting. Its availability is still shown, and the command is
   sent when it returns.
 
-Side effect: a device whose mode call times out gets its temperature with the next
-resend instead of directly after.
+Side effect: when two or more devices are silent at once, the skipped steps of one
+of them (temperature, fan) arrive with the resend instead of directly.
 
 ## Test bench
 
