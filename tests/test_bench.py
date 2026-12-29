@@ -4,7 +4,9 @@ from datetime import timedelta
 import pytest
 
 from bench.engine import GAS, LIVING, MASTER, OFFICE, TZ
-from bench.scenario import CHEAP, DEAR, FLOOR, FROST, SECOND, TIE, Rules, feed, installation
+from bench.scenario import DEAR, FLOOR, FROST, SECOND, TIE, Rules, feed, installation
+
+from custom_components.heating_control.coordinator import HeatingControlCoordinator
 
 
 def play(start, story, **world):
@@ -105,12 +107,32 @@ def test_midnight_year_change_and_clock_change(start):
 def test_price_jitter_around_the_limit_does_not_flip_flop():
     async def story(b):
         for minute in range(12 * 60):
-            b.world['elec'] = TIE + (.012 if minute % 7 < 4 else -.012)
+            # 8 minutes each way: long enough to confirm, so only the dwell holds it.
+            b.world['elec'] = TIE + (.03 if minute % 16 < 8 else -.03)
             await b.minutes(1, feed)
     _, rules = play('2026-12-28T09:30', story)
     times = [t for t, *_ in rules.switches[1:]]
+    assert times
     assert all(b - a >= 1800 for a, b in zip(times, times[1:]))
     assert not rules.broken
+
+
+@pytest.mark.parametrize('share,expected', [(.99, 'electric'), (1.01, 'gas'), (1.08, 'gas')])
+def test_choice_just_below_and_just_above_the_allowed_ratio(share, expected):
+    async def story(b):
+        await b.minutes(3, feed)
+        limit = b.house18['relative_heat_ratio']['electricity_tariff_threshold_eur_kwh']
+        b.world['elec'] = share * limit
+        await b.minutes(60, feed)
+        assert b.source == expected
+    play('2026-12-28T12:00', story)
+
+
+def test_schedule_ends_exactly_on_its_end_minute():
+    in_schedule = HeatingControlCoordinator._is_time_in_schedule
+    assert in_schedule('07:00', '07:00', '09:00') and in_schedule('08:59', '07:00', '09:00')
+    assert not in_schedule('09:00', '07:00', '09:00')
+    assert in_schedule('23:59', '22:30', '07:00') and not in_schedule('07:00', '22:30', '07:00')
 
 
 def test_cold_guard_jitter_around_five_degrees_does_not_flip_flop():
