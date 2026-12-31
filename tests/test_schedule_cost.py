@@ -1,7 +1,8 @@
 from dataclasses import replace
 import pytest
 from custom_components.heating_control.models import DeviceDecision
-from custom_components.heating_control.house18 import GAS, ROOMS
+from custom_components.heating_control.source_profile import profile
+from bench.profile import GAS, ROOMS, PROFILE
 from custom_components.heating_control.schedule_cost import shadow_cost
 
 
@@ -10,7 +11,7 @@ def decision(e, temp=19, mode='heat'):
 
 
 def model(actual, cold=None, costs=None, home=True):
-    return shadow_cost(actual, cold or {GAS: decision(GAS)}, costs or {},
+    return shadow_cost(actual, cold or {GAS: decision(GAS)}, costs or {}, profile(PROFILE),
                        anyone_home=home, outdoor_temp=9)
 
 
@@ -45,7 +46,7 @@ def test_sparse_stale_history_never_becomes_zero_counterfactual():
     assert result['threshold_status'] == 'unidentifiable_not_zero'
     assert result['mode'] == 'shadow_only'
     assert result['missing_calibration']
-    assert result['dispatch_policy'] == 'existing_house18_policy'
+    assert result['dispatch_policy'] == 'existing_profile_policy'
 
 
 def test_house16_isolation_and_no_mutation():
@@ -67,6 +68,6 @@ async def test_shadow_exception_does_not_change_dispatch(runtime, monkeypatch):
     monkeypatch.setattr(module, 'shadow_cost', fail)
     c, _, _ = runtime
     await cycle(runtime)
-    diagnostic = c._economic_diagnostics['house18']
+    diagnostic = c._economic_diagnostics['source']
     assert diagnostic['selected_source'] == 'gas'
     assert diagnostic['schedule_total_cost']['reason'] == 'shadow_diagnostics_error'

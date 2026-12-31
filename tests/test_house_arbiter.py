@@ -5,12 +5,12 @@ import pytest
 
 from custom_components.heating_control import house_arbiter as ha
 
-GAS = "climate.thermostat_hc1"
+GAS = "climate.gas_boiler"
 LIV, BATH, MAS, OFF = (
-    "climate.aircokitchen_aircokitchen",
-    "climate.black_heater",
-    "climate.aircobedroom_8ac419_aircobedroom",
-    "climate.aircobedroom2_aircobedroom2",
+    "climate.living_heat_pump",
+    "climate.bathroom_heater",
+    "climate.master_heat_pump",
+    "climate.office_heat_pump",
 )
 NOW = 100000.0
 FRESH = {"electricity": "fresh", "gas": "fresh", "weather": "fresh"}

@@ -134,7 +134,7 @@ async def test_active_total_not_old_unit_threshold_controls(runtime):
     c.config_entry.data['disabled_devices']=[LIVE_B]
     c.config_entry.data['schedule_total_cost']=runtime_model(now['t'])
     await cycle(runtime)
-    h=c._economic_diagnostics['house18']
+    h=c._economic_diagnostics['source']
     assert h['selected_source']=='electric'  # .9 EUR/kWh fails old per-unit test, but selective total wins
     assert h['reason']=='total_electric_clearly_cheaper'
     assert h['schedule_total_cost']['mode']=='active'
@@ -147,11 +147,11 @@ async def test_active_missing_evidence_overrides_dwell_with_gas(runtime):
     c.config_entry.data['disabled_devices']=[LIVE_B]
     model=runtime_model(now['t']);c.config_entry.data['schedule_total_cost']=model
     await cycle(runtime)
-    assert c._economic_diagnostics['house18']['selected_source']=='electric'
+    assert c._economic_diagnostics['source']['selected_source']=='electric'
     model.pop('evidence_at')
     await cycle(runtime)
-    assert c._economic_diagnostics['house18']['selected_source']=='gas'
-    assert c._economic_diagnostics['house18']['reason']=='total_cost_missing_calibration'
+    assert c._economic_diagnostics['source']['selected_source']=='gas'
+    assert c._economic_diagnostics['source']['reason']=='total_cost_missing_calibration'
 
 
 @pytest.mark.asyncio
@@ -160,7 +160,7 @@ async def test_active_scope_cannot_add_house16(runtime):
     model=runtime_model(now['t']);model['electric_entities'].append(W)
     c.config_entry.data['schedule_total_cost']=model
     await cycle(runtime)
-    assert c._economic_diagnostics['house18']['reason']=='total_cost_scope_invalid'
+    assert c._economic_diagnostics['source']['reason']=='total_cost_scope_invalid'
     assert c.hass.states.get(W).state=='heat'
 
 
@@ -172,7 +172,7 @@ async def test_supported_options_editor_validates_and_preserves_settings():
                            'schedules':[{'id':'keep'}]}
     async def next_step(): return {'type':'next'}
     flow.async_step_gas_conversion=next_step
-    base={'house18_economic_control':True,'source_selection_mode':'legacy_temperature',
+    base={'source_control_enabled':True,'source_selection_mode':'legacy_temperature',
           'gas_price_entity':'sensor.gas','electricity_price_entity':'sensor.elec'}
     bad=await flow.async_step_economic_prices(dict(base,schedule_total_cost_json='{bad'))
     assert bad['errors']=={'base':'invalid_economics'}
@@ -195,20 +195,20 @@ async def test_active_cold_manual_stale_and_dwell_safety(runtime):
     c.config_entry.data['disabled_devices']=[LIVE_B]
     c.config_entry.data['schedule_total_cost']=runtime_model(now['t'])
     await cycle(runtime)
-    assert c._economic_diagnostics['house18']['selected_source']=='electric'
+    assert c._economic_diagnostics['source']['selected_source']=='electric'
     c.config_entry.data['schedule_total_cost']['heat_loss_w_per_k'][LIVE_L]=[1000,1000]
     await cycle(runtime)
-    assert c._economic_diagnostics['house18']['reason'].startswith('hold_dwell:total_')
+    assert c._economic_diagnostics['source']['reason'].startswith('hold_dwell:total_')
     c._house_state={'confirmed_manual':{LIVE_L:now['t']+100}}
     await cycle(runtime)
-    assert c._economic_diagnostics['house18']['reason']=='confirmed_manual_hold'
+    assert c._economic_diagnostics['source']['reason']=='confirmed_manual_hold'
     c._house_state={}
     c.hass.states.get('sensor.elec').last_updated=datetime.fromtimestamp(now['t']-8000,timezone.utc)
     await cycle(runtime)
-    assert c._economic_diagnostics['house18']['selected_source']=='gas'
+    assert c._economic_diagnostics['source']['selected_source']=='gas'
     c.hass.states.get('sensor.weather').state='4'
     await cycle(runtime)
-    assert c._economic_diagnostics['house18']['reason']=='very_cold_gas_guard'
+    assert c._economic_diagnostics['source']['reason']=='very_cold_gas_guard'
 
 
 @pytest.mark.parametrize('key,bad', [
@@ -252,7 +252,7 @@ async def test_stricter_configured_cold_guard_applies_and_reports(runtime):
     m=runtime_model(now['t']);m['cold_gas_guard_c']=10
     c.config_entry.data['schedule_total_cost']=m
     await cycle(runtime)
-    diagnostic=c._economic_diagnostics['house18']
+    diagnostic=c._economic_diagnostics['source']
     assert diagnostic['reason']=='very_cold_gas_guard'
     assert diagnostic['safety_limits']['cold_gas_guard_c']==10
     assert diagnostic['profile_metadata']['gas_entity']==GAS
@@ -267,7 +267,7 @@ async def test_stricter_configured_weather_age_applies(runtime):
     c.config_entry.data['schedule_total_cost']=m
     c.hass.states.get('sensor.weather').last_updated=datetime.fromtimestamp(now['t']-61,timezone.utc)
     await cycle(runtime)
-    assert c._economic_diagnostics['house18']['reason']=='weather_not_fresh_gas_safety'
+    assert c._economic_diagnostics['source']['reason']=='weather_not_fresh_gas_safety'
 
 
 @pytest.mark.asyncio
@@ -276,6 +276,6 @@ async def test_off_restores_unchanged_safety_defaults(runtime):
     c.config_entry.data['schedule_total_cost']={'mode':'off','cold_gas_guard_c':15,
                                                'weather_max_age_seconds':60}
     await cycle(runtime)
-    h=c._economic_diagnostics['house18']
+    h=c._economic_diagnostics['source']
     assert h['reason']=='gas_near_tie_or_cheaper'
     assert h['safety_limits']=={'cold_gas_guard_c':5,'weather_max_age_seconds':7200}

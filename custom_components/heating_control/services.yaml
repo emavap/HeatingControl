@@ -57,7 +57,7 @@ set_relative_heat_ratio:
     (electric tariff / conservative COP) / (gas tariff / conservative efficiency);
     electric runs only while the binding eligible-zone ratio is below the allowed
     ratio for the counted zone count (1 / 2 / 3+ zones). Requires the commissioned
-    House18 adapter. This is a user-tuned heuristic, not a measured physical
+    source control. This is a user-tuned heuristic, not a measured physical
     optimization.
   fields:
     entry_id:

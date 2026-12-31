@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from .profile import PROFILE
 from .engine import BATHROOM, GAS, LIVING, MASTER, OFFICE, TZ, Bench, Device
 
 SECOND = 'climate.second_house'
@@ -38,7 +39,7 @@ def config(**extra):
                                 'cop_uncertainty': .25, 'gas_efficiency_uncertainty': .1,
                                 'zone_groups': {LIVING: 'living', MASTER: 'master', OFFICE: 'office',
                                                 BATHROOM: 'bathroom'}},
-        'house18_economic_control': True, 'source_selection_mode': 'legacy_temperature',
+        'source_control_enabled': True, **PROFILE, 'source_selection_mode': 'legacy_temperature',
         'follow_source_enabled': True, 'follow_source_devices': [SECOND], 'follow_source_floor': FLOOR,
         'schedules': [
             _schedule('living day', '07:00', [LIVING], 19.0, 'cold'),

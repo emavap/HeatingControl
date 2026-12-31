@@ -8,7 +8,7 @@ from homeassistant.helpers.template import Template
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.heating_control.const import DOMAIN
-from custom_components.heating_control.house18 import GAS, ROOMS
+from bench.profile import GAS, ROOMS
 from tests_staging.test_real_ha_setup import isolate, refresh  # noqa: F401
 
 L, W = ROOMS['living'], 'climate.second_boiler'
@@ -25,8 +25,8 @@ def sched(id, entity, start, home, away, mode='heat', band='always'):
 
 def options(**extra):
     return {
-        'house18_economic_control': True, 'source_selection_mode': 'legacy_temperature',
-        'house18_min_dwell_seconds': 60, 'house18_confirm_savings_seconds': 0,
+        'source_control_enabled': True, 'source_gas_entity': GAS, 'source_electric_entities': [L], 'source_selection_mode': 'legacy_temperature',
+        'source_min_dwell_seconds': 60, 'source_confirm_savings_seconds': 0,
         'climate_devices': [W, GAS, L], 'automatic_heating_enabled': True,
         'device_trackers': ['device_tracker.phone'], 'disabled_devices': [],
         'outdoor_temp_sensor': 'sensor.out', 'outdoor_temp_very_cold_threshold': 5.0,
@@ -95,10 +95,10 @@ async def go(hass, entry, clock, elec):
 async def test_lifecycle_restart_and_presence(hass, world, isolate):
     calls, _ = world
     entry = await setup(hass, options(**FOLLOW))
-    assert picture(hass)['house18']['selected_source'] == 'gas' and goal(hass) == 19
+    assert picture(hass)['source']['selected_source'] == 'gas' and goal(hass) == 19
     calls.clear()
     await go(hass, entry, isolate, .10)
-    assert picture(hass)['house18']['selected_source'] == 'electric'
+    assert picture(hass)['source']['selected_source'] == 'electric'
     assert goal(hass) == 17 and goal(hass, GAS) == 10
     assert [c for c in calls if c[0] == W] == [(W, 'set_temperature', 17.0)]
     info = picture(hass)['followers'][W]
@@ -119,7 +119,7 @@ async def test_lifecycle_restart_and_presence(hass, world, isolate):
     # Cold guard, then a restart on gas.
     hass.states.async_set('sensor.out', '4.0', {'unit_of_measurement': '°C'})
     await refresh(hass, entry, isolate)
-    assert picture(hass)['house18']['reason'] == 'very_cold_gas_guard' and goal(hass) == 19
+    assert picture(hass)['source']['reason'] == 'very_cold_gas_guard' and goal(hass) == 19
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     assert goal(hass) == 19
@@ -138,6 +138,8 @@ async def test_hanging_second_boiler_never_delays_the_profile(hass, world, isola
     assert goal(hass, GAS) == 10 and hass.states.get(L).state == 'heat' and goal(hass) == 19
     gate[W].set()
     await hass.async_block_till_done()
+    for _ in range(6):  # the calls timed out; the normal resend comes after five minutes
+        await refresh(hass, entry, isolate)
     assert goal(hass) == 17
 
 
@@ -153,7 +155,7 @@ async def test_master_switch_and_missing_thermostat(hass, world, isolate):
     await coordinator.async_set_master_enabled(True)
     await hass.async_block_till_done()
     # Master off removed the electric demand, so the shared decision is gas now.
-    assert picture(hass)['house18']['selected_source'] == 'gas' and goal(hass) == 19
+    assert picture(hass)['source']['selected_source'] == 'gas' and goal(hass) == 19
     await go(hass, entry, isolate, .10)
     assert goal(hass) == 17
     kept = hass.states.get(W)
@@ -214,7 +216,7 @@ async def test_options_round_trip_keeps_everything_else(hass, world, isolate):
     # Off again: the schedule returns by itself after the reload.
     await walk(hass, entry, {'follow_source_enabled': False})
     await hass.async_block_till_done()
-    assert picture(hass)['house18']['selected_source'] == 'electric'
+    assert picture(hass)['source']['selected_source'] == 'electric'
     assert goal(hass) == 19 and 'followers' not in picture(hass)
 
 
@@ -239,27 +241,62 @@ async def test_invalid_choice_is_rejected_by_the_real_flow(hass, world):
         await walk(hass, entry, {**FOLLOW, 'follow_source_devices': [GAS]})
 
 
-async def test_dashboard_card_renders_live_values(hass, world, isolate):
+async def test_dashboard_renders_live_values(hass, world, isolate):
     from custom_components.heating_control.dashboard import HeatingControlDashboardStrategy
     entry = await setup(hass, options(**FOLLOW))
-    async def cards():
-        view = (await HeatingControlDashboardStrategy(hass, {'entry_id': entry.entry_id}).async_generate())
-        return [c['content'] for c in view['views'][0]['cards'][0]['cards'] if 'Following the source' in
-                str(c.get('content'))]
-    card, = await cards()
+    stored = await HeatingControlDashboardStrategy(hass, {'entry_id': entry.entry_id}).async_generate()
+
+    def markdown(node):
+        if isinstance(node, dict):
+            if node.get('type') == 'markdown':
+                yield node['content']
+            for value in node.values():
+                yield from markdown(value)
+        elif isinstance(node, list):
+            for value in node:
+                yield from markdown(value)
+
+    def page(number):
+        return '\n'.join(Template(text, hass).async_render(parse_result=False)
+                         for text in markdown(stored['views'][number]))
+    diagnostics = 'sensor.heating_control_decision_diagnostics'
+    assert 'Source: gas' in page(0) and 'gas is cheaper or about the same' in page(0)
     await go(hass, entry, isolate, .10)
-    text = Template(card, hass).async_render(parse_result=False)
-    for part in ('**Second**: following', 'source electric', 'Scheduled 19.0°', 'applied 17.0°',
-                 'thermostat now 17.0°', 'Reason: reduced to floor'):
-        assert part in text, text
-    hass.states.async_remove('sensor.heating_control_decision_diagnostics')
-    assert 'no data' in Template(card, hass).async_render(parse_result=False)
-    hass.config_entries.async_update_entry(entry, options=options())
-    await hass.async_block_till_done()
-    assert await cards() == []
+    now = page(0)  # the same stored layout follows the new decision
+    for part in ('Source: electric', 'electric heating is cheap enough', 'Outside 9.4 °C', 'Somebody is home',
+                 'Planned now: 2 heaters', '| Second | 17 °C · second |'):
+        assert part in now, now
+    assert now.count('| Second |') == 1 and 'by hand only' not in now
+    assert GAS not in now and '| Gas' not in now  # lowered to frost: no plan, so no row
+    hass.states.async_set(W, 'auto', {**hass.states.get(W).attributes, 'temperature': 21})
+    assert '| Second | 17 °C · second<br>now set to 21 °C |' in page(0)
+    kept = hass.states.get(W)
+    hass.states.async_set(W, 'unavailable')
+    assert '| Second | **offline** |' in page(0)
+    hass.states.async_set(W, kept.state, kept.attributes)
+    assert '**on now**' in page(1)
+    assert '**Second**: set to 17 °C (schedule says 19 °C)' in page(2)
+    hass.states.async_set('device_tracker.phone', 'not_home')
+    hass.states.async_set('sensor.out', 'unavailable')
+    await refresh(hass, entry, isolate)
+    now = page(0)
+    for part in ('Nobody is home', 'temperature unknown', 'Missing information', 'Outdoor temperature: no value',
+                 'gas is the safe choice'):
+        assert part in now, now
+    assert '_' not in now.replace('climate.', ''), now  # no codes on the first page
+    state = hass.states.get(diagnostics)
+    hass.states.async_set(diagnostics, state.state, {**state.attributes, 'outdoor_missing_long': True})
+    assert 'No outdoor temperature for more than 4 hours' in page(0)
+    for entity in (GAS, L, W):
+        plan = 'binary_sensor.heating_device_' + entry.entry_id.lower() + '_' + entity.split('.')[1]
+        assert hass.states.get(plan), plan
+        hass.states.async_set(plan, 'off', {'active_schedules': [], 'hvac_mode': 'off'})
+    assert 'Nothing is planned for any heater now.' in page(0) and '| Heater |' not in page(0)
+    hass.states.async_remove(diagnostics)
+    assert 'is not reporting' in page(0) and 'no data' in page(2)
 
 
 async def test_downgrade_keeps_options_readable(hass, world):
-    """2.12.2 ignores the new keys: same config version, nothing migrated."""
+    """Same major version: an older release loads the entry and ignores the new keys."""
     entry = await setup(hass, options(**FOLLOW))
-    assert (entry.version, entry.minor_version) == (2, 4)
+    assert (entry.version, entry.minor_version) == (2, 5)

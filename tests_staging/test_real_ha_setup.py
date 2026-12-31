@@ -49,10 +49,22 @@ def economic_data(mode="economic"):
     }
 
 
+class Clock(dict):
+    """One stopped clock for Home Assistant, the states and the integration."""
+
+    def __init__(self, freezer):
+        super().__init__()
+        self._freezer = freezer
+        self["t"] = datetime(2026, 12, 29, 11, 0, tzinfo=timezone.utc).timestamp()
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self._freezer.move_to(datetime.fromtimestamp(value, timezone.utc))
+
+
 @pytest.fixture(autouse=True)
-def isolate(enable_custom_integrations, monkeypatch):
-    clock = {"t": time.time()}
-    monkeypatch.setattr(time, "time", lambda: clock["t"])
+def isolate(enable_custom_integrations, monkeypatch, freezer):
+    clock = Clock(freezer)
     real_sleep = asyncio.sleep
 
     async def quick_sleep(seconds, *a, **k):
@@ -112,7 +124,7 @@ async def test_migration_23_setup_legacy_default_behaves_as_baseline(hass):
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    assert entry.minor_version == 4 and entry.data["source_selection_mode"] == "legacy_temperature"
+    assert entry.minor_version == 5 and entry.data["source_selection_mode"] == "legacy_temperature"
     assert heating(hass) == [G] and not any(c[1] == H for c in calls)
     diag = hass.data[DOMAIN][entry.entry_id].data.diagnostics.as_dict()
     assert diag["source_selection"]["mode"] == "legacy_temperature" and diag["source_selection"]["zones"] == {}
@@ -321,9 +333,9 @@ async def test_unload_retires_old_verifier_before_new_owner(hass,isolate):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('use_total_model', [False, True])
-async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate, use_total_model):
+async def test_source_94_gas_own_schedule_and_tariff_reverse(hass, isolate, use_total_model):
     """Fixed production IDs, simulated devices only; no live HA/network access."""
-    from custom_components.heating_control.house18 import GAS, ROOMS
+    from bench.profile import GAS, ROOMS, PROFILE
     gas, living, wing = GAS, ROOMS['living'], 'climate.independent_house16'
     calls = []
     for entity, target in ((gas, 10), (living, 19), (wing, 20)):
@@ -350,8 +362,8 @@ async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate, use
                 'device_entities': [entity], 'temperature': target, 'hvac_mode': 'heat',
                 'fan_mode': None, 'only_when_home': False, 'temp_condition': band}
     data = {
-        'house18_economic_control': True, 'source_selection_mode': 'legacy_temperature',
-        'house18_min_dwell_seconds': 60, 'house18_confirm_savings_seconds': 30,
+        'source_control_enabled': True, **PROFILE, 'source_selection_mode': 'legacy_temperature',
+        'source_min_dwell_seconds': 60, 'source_confirm_savings_seconds': 30,
         'climate_devices': [gas, living, wing], 'automatic_heating_enabled': True,
         'outdoor_temp_sensor': 'sensor.house18_weather', 'outdoor_temp_very_cold_threshold': 5,
         'outdoor_temp_threshold': 18, 'outdoor_temp_cool_threshold': 25,
@@ -385,7 +397,7 @@ async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate, use
     coordinator = hass.data[DOMAIN][entry.entry_id]
     diag = coordinator.data.diagnostics.as_dict()
     assert diag['outdoor_temp'] == 9.4 and diag['outdoor_temp_state'] == 'cold'
-    selected = diag['source_selection']['house18']
+    selected = diag['source_selection']['source']
     assert selected['selected_source'] == 'gas'
     assert selected['desired'][gas]['target_temp'] == 19
     if use_total_model:
@@ -395,7 +407,7 @@ async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate, use
     calls.clear()
     hass.states.async_set('sensor.elec', '.01', attrs)
     await refresh(hass, entry, isolate, advance=1)
-    assert coordinator.data.diagnostics.source_selection['house18']['selected_source'] == 'gas'
+    assert coordinator.data.diagnostics.source_selection['source']['selected_source'] == 'gas'
     await refresh(hass, entry, isolate, advance=61)
     await refresh(hass, entry, isolate, advance=1)
     assert hass.states.get(living).state == 'heat'
@@ -403,7 +415,7 @@ async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate, use
     assert hass.states.get(gas).state == 'heat'  # frost, NEVER burner-state inference
     assert hass.states.get(gas).attributes['temperature'] == 10
     assert not [c for c in calls if c[0] == wing]
-    assert coordinator.data.diagnostics.source_selection['house18']['selected_source'] == 'electric'
+    assert coordinator.data.diagnostics.source_selection['source']['selected_source'] == 'electric'
     calls.clear()
     await refresh(hass, entry, isolate, advance=1)
     assert not calls
@@ -412,7 +424,7 @@ async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate, use
     await hass.async_block_till_done()
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    assert hass.data[DOMAIN][entry.entry_id].data.diagnostics.source_selection['house18']['selected_source'] == 'electric'
+    assert hass.data[DOMAIN][entry.entry_id].data.diagnostics.source_selection['source']['selected_source'] == 'electric'
     assert hass.states.get(gas).attributes['temperature'] == 10
     # Unknown electricity after restart must restore whole-house gas immediately,
     # despite the electric incumbent's economic dwell and its frost10 target.
@@ -420,7 +432,7 @@ async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate, use
     hass.states.async_set('sensor.elec', 'unknown', attrs)
     await refresh(hass, entry, isolate, advance=1)
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    selected = coordinator.data.diagnostics.source_selection['house18']
+    selected = coordinator.data.diagnostics.source_selection['source']
     assert selected['selected_source'] == 'gas'
     assert selected['reason'] == ('total_cost_missing_calibration' if use_total_model
                                   else 'electric_price_or_scope_unavailable_gas_safety')
@@ -428,13 +440,13 @@ async def test_house18_94_gas_own_schedule_and_tariff_reverse(hass, isolate, use
     await refresh(hass, entry, isolate, advance=1)
     assert hass.states.get(living).state == 'off'
     assert not [c for c in calls if c[0] == wing]
-    assert 'pending' not in coordinator._house18_state
+    assert 'pending' not in coordinator._source_state
 
 
 @pytest.mark.asyncio
-async def test_house18_relative_heat_ratio_policy_persistence_and_service(hass, isolate):
+async def test_source_relative_heat_ratio_policy_persistence_and_service(hass, isolate):
     """Active relative heat-ratio heuristic: dispatch, restart persistence, service edit."""
-    from custom_components.heating_control.house18 import GAS, ROOMS
+    from bench.profile import GAS, ROOMS, PROFILE
     gas, living, wing = GAS, ROOMS['living'], 'climate.independent_house16'
     calls = []
     for entity, target in ((gas, 10), (living, 19), (wing, 20)):
@@ -461,8 +473,8 @@ async def test_house18_relative_heat_ratio_policy_persistence_and_service(hass, 
                 'device_entities': [entity], 'temperature': target, 'hvac_mode': 'heat',
                 'fan_mode': None, 'only_when_home': False, 'temp_condition': band}
     data = {
-        'house18_economic_control': True, 'source_selection_mode': 'legacy_temperature',
-        'house18_min_dwell_seconds': 60, 'house18_confirm_savings_seconds': 30,
+        'source_control_enabled': True, **PROFILE, 'source_selection_mode': 'legacy_temperature',
+        'source_min_dwell_seconds': 60, 'source_confirm_savings_seconds': 30,
         'climate_devices': [gas, living, wing], 'automatic_heating_enabled': True,
         'outdoor_temp_sensor': 'sensor.house18_weather', 'outdoor_temp_very_cold_threshold': 5,
         'outdoor_temp_threshold': 18, 'outdoor_temp_cool_threshold': 25,
@@ -482,7 +494,7 @@ async def test_house18_relative_heat_ratio_policy_persistence_and_service(hass, 
     await hass.async_block_till_done()
     await refresh(hass, entry, isolate, advance=1)
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    selected = coordinator.data.diagnostics.as_dict()['source_selection']['house18']
+    selected = coordinator.data.diagnostics.as_dict()['source_selection']['source']
     assert selected['selected_source'] == 'gas'
     assert selected['reason'] == 'relative_gas_near_tie_or_cheaper'
     rr = selected['relative_heat_ratio']
@@ -496,7 +508,7 @@ async def test_house18_relative_heat_ratio_policy_persistence_and_service(hass, 
     await refresh(hass, entry, isolate, advance=1)
     await refresh(hass, entry, isolate, advance=61)
     await refresh(hass, entry, isolate, advance=1)
-    assert coordinator.data.diagnostics.source_selection['house18']['selected_source'] == 'electric'
+    assert coordinator.data.diagnostics.source_selection['source']['selected_source'] == 'electric'
     assert hass.states.get(living).state == 'heat'
     assert hass.states.get(gas).attributes['temperature'] == 10  # frost10
     assert not [c for c in calls if c[0] == wing]
@@ -506,7 +518,7 @@ async def test_house18_relative_heat_ratio_policy_persistence_and_service(hass, 
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    assert coordinator.data.diagnostics.source_selection['house18']['selected_source'] == 'electric'
+    assert coordinator.data.diagnostics.source_selection['source']['selected_source'] == 'electric'
     assert coordinator.config['relative_heat_ratio']['mode'] == 'active'
     # Service edit: tighten the allowed ratio so the current ratio no longer passes.
     await hass.services.async_call(
@@ -515,8 +527,8 @@ async def test_house18_relative_heat_ratio_policy_persistence_and_service(hass, 
     await hass.async_block_till_done()
     assert coordinator.config['relative_heat_ratio']['allowed_ratios'] == [0.01, 0.01, 0.01]
     await refresh(hass, entry, isolate, advance=61)  # electric→gas dwell/confirmation elapse
-    assert coordinator.data.diagnostics.source_selection['house18']['selected_source'] == 'gas'
-    assert coordinator.data.diagnostics.source_selection['house18']['reason'].startswith('relative_gas')
+    assert coordinator.data.diagnostics.source_selection['source']['selected_source'] == 'gas'
+    assert coordinator.data.diagnostics.source_selection['source']['reason'].startswith('relative_gas')
     # Invalid (nonincreasing) table is rejected by the service.
     with pytest.raises(Exception):
         await hass.services.async_call(
@@ -524,9 +536,9 @@ async def test_house18_relative_heat_ratio_policy_persistence_and_service(hass, 
             {'entry_id': entry.entry_id, 'allowed_ratios': [0.5, 0.9, 0.8]}, blocking=True)
 
 
-async def test_house18_outdoor_max_age_option_default_update_reload_restart(hass, hass_storage, isolate):
+async def test_source_outdoor_max_age_option_default_update_reload_restart(hass, hass_storage, isolate):
     """Dedicated outdoor freshness option: default 2 h, options update to 4 h survives reload/restart."""
-    from custom_components.heating_control.house18 import GAS, ROOMS
+    from bench.profile import GAS, ROOMS, PROFILE
     gas, living = GAS, ROOMS['living']
     for entity, target in ((gas, 10), (living, 19)):
         hass.states.async_set(entity, 'heat', {'temperature': target, 'hvac_modes': ['heat', 'off']})
@@ -548,7 +560,7 @@ async def test_house18_outdoor_max_age_option_default_update_reload_restart(hass
         'device_entities': [entity], 'temperature': t, 'hvac_mode': 'heat', 'fan_mode': None,
         'only_when_home': False, 'temp_condition': band}
     data = {
-        'house18_economic_control': True, 'source_selection_mode': 'legacy_temperature',
+        'source_control_enabled': True, **PROFILE, 'source_selection_mode': 'legacy_temperature',
         'climate_devices': [gas, living], 'automatic_heating_enabled': True,
         'outdoor_temp_sensor': 'sensor.house18_weather', 'outdoor_temp_very_cold_threshold': 5,
         'outdoor_temp_threshold': 18, 'outdoor_temp_cool_threshold': 25,
@@ -565,7 +577,7 @@ async def test_house18_outdoor_max_age_option_default_update_reload_restart(hass
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     await refresh(hass, entry, isolate, advance=1)
-    h18 = lambda: hass.data[DOMAIN][entry.entry_id].data.diagnostics.source_selection['house18']
+    h18 = lambda: hass.data[DOMAIN][entry.entry_id].data.diagnostics.source_selection['source']
     assert h18()['outdoor_max_age_seconds'] == 7200
     hass.config_entries.async_update_entry(entry, options={**data, 'outdoor_temp_max_age_minutes': 240})
     await hass.async_block_till_done()

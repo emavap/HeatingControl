@@ -38,7 +38,7 @@
   const friendly = (r) => (r ? REASONS[r] || String(r).replace(/_/g, " ") : "");
   const esc = (v) =>
     String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const eur = (v) => (v === null || v === undefined || !Number.isFinite(v) ? "–" : `${v < 0 ? "−" : ""}${Math.abs(v).toFixed(3)}`);
+  const eur = (v) => (v === null || v === undefined || !Number.isFinite(v) ? "–" : `${v < 0 ? "−" : ""}${(Math.abs(v) * 100).toFixed(1)}`);
   // Colour-blind-safe palette (Okabe-Ito) plus a dash pattern per kind.
   const PALETTE = ["#0072B2", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#999999"];
   const GAS_COLOR = "#E69F00";
@@ -261,7 +261,7 @@
       if (!r) return "";
       const temp = m.temps[i];
       const b = m.basis[i];
-      const head = `<b>${this._fmt(r[0], true)}–${this._fmt(r[1])}</b> · price ${eur(r[2])} €/kWh · ` +
+      const head = `<b>${this._fmt(r[0], true)}–${this._fmt(r[1])}</b> · price ${eur(r[2])} ct/kWh · ` +
         (temp === null || temp === undefined ? "temp unknown" : `${Number(temp).toFixed(1)} °C${b === "current" ? " (current)" : b === "current+forecast" ? " (current→forecast)" : ""}`);
       const rows = m.series.filter((s) => !s.hidden).map((s) => {
         const c = s.cost[i];
@@ -300,7 +300,7 @@
         `Temperature: ${esc(t.entity || "no weather entity")} hourly forecast${t.fetched_at ? ", fetched " + esc(t.fetched_at) : ""}${t.status !== "ok" ? " — " + esc(friendly(t.reason)) : ""}; interpolated to quarter hours, no value held into the future.`,
       ];
       const devs = m.series.map((s) => `<li><b>${esc(s.label)}</b>: ${esc(s.coverage)}. ${s.override ? "Browser-only override; not verified." : esc(s.assumption || "")}${s.reason ? " " + esc(friendly(s.reason)) : ""}</li>`).join("");
-      const gas = a.gas && a.gas.status === "estimate" ? `<li>Gas ${eur(a.gas.price)} €/kWh fixed all-in ÷ η ${esc(a.gas.efficiency)} (HHV, assumed).${(a.gas.warnings || []).map((w) => " " + esc(w) + ".").join("")}</li>` : "";
+      const gas = a.gas && a.gas.status === "estimate" ? `<li>Gas ${eur(a.gas.price)} ct/kWh fixed all-in ÷ η ${esc(a.gas.efficiency)} (HHV, assumed).${(a.gas.warnings || []).map((w) => " " + esc(w) + ".").join("")}</li>` : "";
       const ctl = a.control || {};
       return `<details class="why"${this._whyOpen ? " open" : ""}><summary>Why / assumptions</summary>
         <ul class="sm">${(a.assumptions || []).map((x) => `<li>${esc(x)}</li>`).join("")}${gas}${devs}<li>${sources.join("</li><li>")}</li></ul>
@@ -361,7 +361,7 @@
       let summary;
       if (sum.cheapest) {
         const g = m.series.find((s) => s.kind === "gas" && s.cost[sum.i] !== null);
-        summary = `Cheapest now: <b>${esc(sum.cheapest.s.label)}</b> ${eur(sum.cheapest.c)} €/kWh` +
+        summary = `Cheapest now: <b>${esc(sum.cheapest.s.label)}</b> ${eur(sum.cheapest.c)} ct/kWh` +
           (sum.cheapest.s.coverage ? ` <span class="sm">(${esc(sum.cheapest.s.coverage)})</span>` : "") +
           (g && g !== sum.cheapest.s ? ` · Gas ${eur(g.cost[sum.i])}` : "");
       } else summary = "No heater has a known cost right now.";
@@ -381,7 +381,7 @@
       if (!a.tomorrow_published) chips.push("tomorrow's prices not published");
       const legend = m.series.map((s) => `<button type="button" data-toggle="${esc(s.id)}" aria-pressed="${s.hidden ? "false" : "true"}" title="${esc(s.coverage)}"><span class="sw" style="background:${s.color}${s.dash ? ";background:repeating-linear-gradient(90deg," + s.color + " 0 4px,transparent 4px 7px)" : ""}"></span>${esc(s.label)}</button>`).join("");
       this.shadowRoot.innerHTML = `${style}<ha-card><h3>Heating cost outlook</h3>
-        <div class="sm">Delivered heat, €/kWh — lower is cheaper. Informational; controls nothing. Rooms differ: not interchangeable.</div>
+        <div class="sm">Delivered heat, ct/kWh — lower is cheaper. Informational; controls nothing. Rooms differ: not interchangeable.</div>
         <div class="sum">${summary}</div>${chips.map((c) => `<span class="chip">${c}</span>`).join("")}
         <div class="leg">${legend}<button type="button" data-bands aria-pressed="${this._bandsOn() ? "true" : "false"}" title="Shaded ranges: gas price bounds, heat-pump COP uncertainty">± ranges</button></div>${this._chart(m)}<div id="readout" aria-live="polite"></div>${this._why(a, m)}</ha-card>`;
       this._updateSelection();

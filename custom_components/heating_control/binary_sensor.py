@@ -111,9 +111,11 @@ class PresenceBinarySensor(HeatingControlBinarySensor):
         self._attr_device_class = BinarySensorDeviceClass.PRESENCE
 
     @property
-    def is_on(self) -> bool:
-        """Return true if at least one tracked person is home."""
+    def is_on(self) -> bool | None:
+        """Return true if at least one tracked person is home; None while loading."""
         snapshot = self.coordinator.data
+        if getattr(self.coordinator, '_presence_assumed', False) is True:
+            return None  # nobody has reported since the start: the heating assumes home
         return bool(snapshot and snapshot.anyone_home)
 
 

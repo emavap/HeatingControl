@@ -277,7 +277,7 @@ def device_costs(config, states, now=None):
                 and device["cop_source"] == "midea_proxy_unverified"
             ):
                 result["warnings"].append(
-                    "Qlima uses copied Midea COP assumption, not verified"
+                    "COP copied from a similar heat pump, not verified"
                 )
         except (ValueError, TypeError, OverflowError) as err:
             result["reason"] = str(err)

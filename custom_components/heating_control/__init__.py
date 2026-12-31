@@ -8,6 +8,7 @@ from typing import Any, Optional
 __all__ = ["async_setup_entry", "async_unload_entry"]
 
 from .device_economics import migrate_config
+from .source_profile import from_old_names, migrate as migrate_source_profile
 
 import voluptuous as vol
 
@@ -62,7 +63,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Config entry version for migrations
 CONFIG_VERSION = 2
-CONFIG_MINOR_VERSION = 4
+CONFIG_MINOR_VERSION = 5
 
 PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR, Platform.SWITCH]
 
@@ -128,7 +129,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.info("Migration to version 2.2 complete")
 
     # Stage all additive migrations before a single persistence operation.
-    if entry.version == 2 and entry.minor_version < 4:
+    if entry.version == 2 and entry.minor_version < 5:
         data = dict(entry.data)
         options = dict(entry.options)
         if entry.minor_version < 3:
@@ -136,9 +137,12 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 options = _migrate_outdoor_temperature_config(options)
             else:
                 data = _migrate_outdoor_temperature_config(data)
-        updates = {"minor_version": CONFIG_MINOR_VERSION, "data": migrate_config(data)}
+        if entry.minor_version < 4:
+            data = migrate_config(data)
+            options = migrate_config(options) if options else options
+        updates = {"minor_version": CONFIG_MINOR_VERSION, "data": migrate_source_profile(data)}
         if options:
-            updates["options"] = migrate_config(options)
+            updates["options"] = migrate_source_profile(options)
         hass.config_entries.async_update_entry(entry, **updates)
 
     return True
@@ -257,11 +261,21 @@ def _migrate_outdoor_temperature_config(config: dict[str, Any]) -> dict[str, Any
     return migrated
 
 
+@callback
+def _take_over_old_names(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """After a visit to 2.13.1: go on with the settings that were changed there."""
+    updates = {key: new for key, old in (("data", dict(entry.data)), ("options", dict(entry.options)))
+               if (new := from_old_names(old)) != old}
+    if updates:
+        hass.config_entries.async_update_entry(entry, **updates)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Heating Control from a config entry."""
     previous = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if previous is not None:
         await previous.async_retire_controllers()
+    _take_over_old_names(hass, entry)
     coordinator = HeatingControlCoordinator(hass, entry)
 
     await coordinator.async_config_entry_first_refresh()
@@ -438,10 +452,10 @@ async def _async_setup_frontend(hass: HomeAssistant) -> None:
                 hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_STRATEGY_SCRIPT}?v=20261207-graph6"
             )
         frontend.add_extra_js_url(
-            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=20261207-graph6"
+            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=2.14.0"
         )
         frontend.add_extra_js_url(
-            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=20261226-ratio3"
+            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=2.14.0"
         )
     except Exception:  # pylint: disable=broad-except
         hass.data.pop(FRONTEND_REGISTERED_KEY, None)
@@ -460,10 +474,10 @@ def _teardown_frontend(hass: HomeAssistant) -> None:
             hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_STRATEGY_SCRIPT}?v=20261207-graph6"
         )
     frontend.remove_extra_js_url(
-        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=20261207-graph6"
+        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=2.14.0"
     )
     frontend.remove_extra_js_url(
-        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=20261226-ratio3"
+        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=2.14.0"
     )
 
 

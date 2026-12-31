@@ -14,15 +14,19 @@ __all__ = ["HeatingControlCoordinator"]
 from homeassistant.const import STATE_HOME, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .house_arbiter import arbitrate, validated_state
 from .device_economics import device_costs
 from .safety_policy import outdoor_max_age_seconds, safety_limits
 from .price_gate import apply_price_gate
-from .house18 import (GAS as HOUSE18_GAS, MEMBERS as HOUSE18_MEMBERS,
-                      select as select_house18, validate_state as validate_house18_state)
+from .source_profile import (ENABLED_KEY as SOURCE_ENABLED, LEGACY_STORE, SourceProfile,
+                             profile as source_profile, select as select_source,
+                             validate_state as validate_source_state)
 from .follow_source import FollowerLane, settings as follow_settings
 from .economic_dispatch import validate_zones, choose, safe_source, zone_decisions
+from .input_health import input_issues, is_moment, usable
+from .reasons import describe
 from homeassistant.helpers.storage import Store
 
 from .const import (
@@ -81,9 +85,15 @@ from .models import DeviceDecision, DiagnosticsSnapshot, HeatingStateSnapshot, S
 _LOGGER = logging.getLogger(__name__)
 
 MINUTES_PER_DAY = 24 * 60
-HOUSE18_UNCONFIRMED_LIMIT = 1800
-HOUSE18_UNCONFIRMED_PAUSE = 7200
+SOURCE_UNCONFIRMED_LIMIT = 1800
+SOURCE_UNCONFIRMED_PAUSE = 7200
 OUTDOOR_TEMP_PLAUSIBLE = (-50.0, 60.0)
+OUTDOOR_BANDS = frozenset(('very_cold', 'cold', 'mild', 'warm'))
+MEMORY_SAVE_INTERVAL = 900
+PRESENCE_MEMORY = 7200  # how long the last known presence counts after a restart
+STORAGE_TIMEOUT = 5
+CYCLE_MARGIN = 2
+LONG_OUTAGE = 4 * 3600
 
 HVAC_MODES_WITH_TEMPERATURE = {"heat", "cool", "heat_cool", "auto"}
 
@@ -152,6 +162,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             final_settle=DEFAULT_FINAL_SETTLE,
             device_off_temperatures=device_off_temperatures,
             status_changed_callback=self.async_request_refresh,
+            fast_confirm=self._fast_confirm(config),
         )
         # Track schedule states including settings (not just is_active)
         # Key: schedule_id, Value: (is_active, hvac_mode, target_temp, target_fan)
@@ -174,6 +185,13 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         self._economic_handover = {}
         self._economic_started = time.time()
         self._economic_diagnostics = {}
+        self._memory_restored = False
+        self._band_store = self._presence_store = None
+        self._band_saved = (None, 0.0)
+        self._band_at: Optional[float] = None  # last moment with an outdoor value
+        self._tracker_memory: Dict[str, Tuple[bool, float]] = {}
+        self._presence_saved: Dict[str, Tuple[bool, float]] = {}
+        self._trackers_reported: Set[str] = set()
 
         # Counter for "soft updates" in progress (schedule/device toggles).
         # When > 0, the config entry update listener should skip full reload.
@@ -206,6 +224,16 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         """
         return self.config_entry.options or self.config_entry.data
 
+    @property
+    def _source_profile(self) -> SourceProfile:
+        """Gas source and electric rooms of the source decision, from the options."""
+        return source_profile(self.config)
+
+    @staticmethod
+    def _fast_confirm(config) -> frozenset:
+        """Devices whose handover waits for their answer."""
+        return source_profile(config).members if config.get(SOURCE_ENABLED) is True else frozenset()
+
     def refresh_controller_config(self) -> None:
         """Refresh controller configuration from current config.
 
@@ -213,6 +241,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         """
         device_off_temperatures = self.config.get(CONF_DEVICE_OFF_TEMPERATURES, {})
         self._controller.update_device_off_temperatures(device_off_temperatures)
+        self._controller.fast_confirm = self._fast_confirm(self.config)
         lane = self.__dict__.get('_follower_lane')
         if lane is not None:
             lane.controller.update_device_off_temperatures(device_off_temperatures)
@@ -299,8 +328,107 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             self._force_update = self._force_update or forced
             raise UpdateFailed(f"Error updating heating control: {err}") from err
 
+    # -- stored values ----------------------------------------------------------
+
+    async def _async_read(self, store, check):
+        """A stored value after ``check``; a damaged one never stops the heating."""
+        try:
+            async with asyncio.timeout(STORAGE_TIMEOUT):
+                raw = await store.async_load()
+            return check(raw)
+        except Exception as err:
+            _LOGGER.warning("Starting without the stored %s: %r", getattr(store, 'key', 'value'), err)
+            return check(None)
+
+    @staticmethod
+    async def _async_write(store, data) -> bool:
+        try:
+            await store.async_save(data)
+            return True
+        except Exception as err:
+            _LOGGER.warning("Could not store %s: %r", getattr(store, 'key', 'value'), err)
+            return False
+
+    async def _async_restore_memory(self) -> None:
+        """Last outdoor band (for its hysteresis) and last presence, across a restart."""
+        if getattr(self, '_memory_restored', True):
+            return
+        self._memory_restored = True
+        now, entry, sensor = time.time(), self.config_entry.entry_id, self.config.get(CONF_OUTDOOR_TEMP_SENSOR)
+        self._band_store = Store(self.hass, 1, 'heating_control_band_' + entry)
+        self._presence_store = Store(self.hass, 1, 'heating_control_presence_' + entry)
+
+        def check_band(raw):
+            if raw is None:
+                return None
+            band, stamp = raw['band'], raw['at']
+            if not isinstance(band, str) or band not in OUTDOOR_BANDS or not is_moment(stamp, now):
+                raise ValueError('not a band with a time')
+            fresh = now - stamp <= outdoor_max_age_seconds(self.config)
+            return (band, stamp) if fresh and raw.get('sensor') == sensor else None
+
+        def check_presence(raw):
+            result = {}
+            for tracker, value in ({} if raw is None else raw['trackers']).items():
+                home, stamp = value['home'], value['at']
+                if not isinstance(home, bool) or not is_moment(stamp, now):
+                    raise ValueError('not a presence with a time')
+                result[tracker] = (home, stamp)
+            return result
+
+        saved = await self._async_read(self._band_store, check_band)
+        if saved:
+            self._previous_outdoor_temp_state, self._band_at = saved
+            self._band_saved = saved
+        self._tracker_memory = await self._async_read(self._presence_store, check_presence)
+        self._presence_saved = dict(self._tracker_memory)
+
+    async def _async_store_memory(self, snapshot) -> None:
+        now, band = time.time(), snapshot.diagnostics.outdoor_temp_state
+        if getattr(self, '_band_store', None) is not None and (
+                band in OUTDOOR_BANDS and snapshot.diagnostics.outdoor_temp is not None
+                and not (band == self._band_saved[0] and 0 <= now - self._band_saved[1] < MEMORY_SAVE_INTERVAL)
+                and await self._async_write(self._band_store, {
+                    'band': band, 'at': now, 'sensor': self.config.get(CONF_OUTDOOR_TEMP_SENSOR)})):
+            self._band_saved = (band, now)
+        memory = dict(self.__dict__.get('_tracker_memory') or {})
+        if getattr(self, '_presence_store', None) is not None and any(
+                e not in self._presence_saved or value[0] != self._presence_saved[e][0]
+                or value[1] - self._presence_saved[e][1] >= MEMORY_SAVE_INTERVAL
+                for e, value in memory.items()):
+            if await self._async_write(self._presence_store, {'trackers': {
+                    e: {'home': home, 'at': at} for e, (home, at) in memory.items()}}):
+                self._presence_saved = memory
+
+    # -- presence --------------------------------------------------------------------
+
+    def _tracker_value(self, entity_id) -> Optional[bool]:
+        """True home, False away, None unknown.
+
+        A tracker that gave no value yet since the start counts as what it said last,
+        for PRESENCE_MEMORY at most. Once it has reported, silence is unknown.
+        """
+        state = self.hass.states.get(entity_id)
+        memory = self.__dict__.get('_tracker_memory')
+        if usable(state):
+            home = state.state == STATE_HOME
+            if memory is not None:
+                memory[entity_id] = (home, time.time())
+                self._trackers_reported.add(entity_id)
+            return home
+        if memory is None or entity_id in self._trackers_reported or entity_id not in memory:
+            return None
+        home, stamp = memory[entity_id]
+        return home if 0 <= time.time() - stamp <= PRESENCE_MEMORY else None
+
+    def _cycle_deadline(self) -> float | None:
+        """Moment before which every command of this cycle must be finished."""
+        started = getattr(self, '_last_update_start', None)
+        return None if started is None else started + UPDATE_CYCLE_TIMEOUT - CYCLE_MARGIN
+
     async def _async_update_data_internal(self) -> HeatingStateSnapshot:
         """Internal update logic without timeout wrapper."""
+        await self._async_restore_memory()
         snapshot = await self.hass.async_add_executor_job(
             self._calculate_heating_state
         )
@@ -310,15 +438,15 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         snapshot, economic_members = await self._async_economic_selection(
             snapshot, should_apply_control, should_reset_history
         )
-        snapshot, house18_changed = await self._async_house18_selection(snapshot)
+        snapshot, source_changed = await self._async_source_selection(snapshot)
         # Followers only read the finished decision; their commands run in their
         # own background lane, so nothing below waits for them.
         snapshot, followers = self._plan_followers(
             snapshot, should_apply_control, should_reset_history)
-        if house18_changed and not should_apply_control:
-            # Tariff crossing: ONLY changed House18 targets; preserve House16.
+        if source_changed and not should_apply_control:
+            # Tariff crossing: ONLY changed source targets; preserve the other devices.
             await self._async_apply_control(
-                [snapshot.device_decisions[e] for e in house18_changed
+                [snapshot.device_decisions[e] for e in source_changed
                  if snapshot.device_decisions[e].hvac_mode is not None],
                 preserve_history=set(snapshot.device_decisions),
             )
@@ -372,11 +500,12 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             self._control_issues = self._controller.control_issues
             self._unconfirmed_devices = self._controller.unconfirmed_devices
 
-        if '_house18_planned_decisions' in self.__dict__:
+        if '_source_planned_decisions' in self.__dict__:
             # Only now are the profile targets really handed to the controller; a
             # cycle that timed out above plans the same change again.
-            self._house18_previous_decisions = self._house18_planned_decisions
+            self._source_previous_decisions = self._source_planned_decisions
         if not should_apply_control:
+            await self._async_send_postponed(snapshot, followers)
             await self._async_resend_undelivered(snapshot, followers)
 
         self._controller.clear_resolved_observation_issues()
@@ -384,6 +513,10 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         self._merge_follower_status(followers)
         await self._async_house_feedback(snapshot)
         self._update_previous_states(snapshot)
+        await self._async_store_memory(snapshot)
+        if self._controller.has_postponed:
+            # Do not leave the rest for a minute; started apart, so this cycle can end.
+            self.hass.async_create_task(self.async_request_refresh())
         if followers:
             self._follower_lane.cycle_completed()
 
@@ -393,19 +526,33 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
 
         return snapshot
 
+    async def _async_send_postponed(self, snapshot, followers) -> None:
+        """Send what the previous cycle had no time for. Not a new event: a device
+        whose target did not change is left alone."""
+        waiting = self._controller.take_postponed()
+        decisions = [d for e, d in snapshot.device_decisions.items()
+                     if e in waiting and e not in followers and d.hvac_mode is not None]
+        # Heaters that answered before go first; the silent ones cannot hold them up.
+        decisions.sort(key=lambda d: self._controller.was_silent(d.entity_id))
+        if decisions:
+            self._timed_out_devices |= set(await self._async_apply_control(
+                decisions, preserve_history=set(snapshot.device_decisions)))
+
     async def _async_resend_undelivered(self, snapshot, followers) -> None:
         """Send lost commands again, with today's decision for that device."""
         due = sorted((e for e in self._controller.take_due_undelivered()
                       if e in snapshot.device_decisions and e not in followers
                       and snapshot.device_decisions[e].hvac_mode is not None),
-                     key=lambda e: (e != HOUSE18_GAS, e))
+                     key=lambda e: (e != self._source_profile.gas, e))
         if not due:
             return
         # One device per cycle: several hanging devices must not time out the cycle.
         entity = due[0]
+        if not self._controller.time_for_one(self._cycle_deadline()):
+            return  # still due in the next cycle
         _LOGGER.info("Sending the undelivered command for %s again", entity)
         self._controller.clear_history([entity])
-        self._timed_out_devices = set(await self._async_apply_control(
+        self._timed_out_devices |= set(await self._async_apply_control(
             [snapshot.device_decisions[entity]],
             preserve_history=set(snapshot.device_decisions)))
 
@@ -419,7 +566,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         options = follow_settings(self.config)
         if not options.enabled:
             return snapshot, frozenset()
-        selection = self._economic_diagnostics.get('house18')
+        selection = self._economic_diagnostics.get('source')
         if not options.active or not selection:
             self._economic_diagnostics['followers'] = {
                 e: {'following': False, 'reason': 'economic_control_disabled'}
@@ -462,33 +609,39 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
 
     async def _async_apply_control(self, decisions, *, preserve_history=()):
         """Recheck explicit intent atomically with dispatch (same lock order as API)."""
-        if self.config.get('house18_economic_control') is not True:
-            return await self._controller.async_apply(decisions, preserve_history=preserve_history)
+        deadline = self._cycle_deadline()
+        if self.config.get(SOURCE_ENABLED) is not True:
+            return await self._controller.async_apply(
+                decisions, preserve_history=preserve_history, deadline=deadline)
         lock = self.__dict__.setdefault('_house_lock', asyncio.Lock())
         async with lock:
             decisions = list(decisions)
             manual = validated_state(getattr(self, '_house_state', {}), time.time()).get('confirmed_manual', {})
-            if HOUSE18_MEMBERS.intersection(manual):
-                preserve_history = set(preserve_history) | HOUSE18_MEMBERS
-                decisions = [d for d in decisions if d.entity_id not in HOUSE18_MEMBERS]
-            return await self._controller.async_apply(decisions, preserve_history=preserve_history)
+            if self._source_profile.members.intersection(manual):
+                preserve_history = set(preserve_history) | self._source_profile.members
+                decisions = [d for d in decisions if d.entity_id not in self._source_profile.members]
+            return await self._controller.async_apply(
+                decisions, preserve_history=preserve_history, deadline=deadline)
 
-    async def _async_house18_selection(self, snapshot):
+    async def _async_source_selection(self, snapshot):
         """One schedule engine, scoped virtual band, persistent hysteresis."""
-        if self.config.get('house18_economic_control') is not True:
+        if self.config.get(SOURCE_ENABLED) is not True:
             return snapshot, set()
         lock = self.__dict__.setdefault('_house_lock', asyncio.Lock())
         async with lock:
             now = time.time()
-            if not hasattr(self, '_house18_store'):
-                self._house18_store = Store(self.hass, 1, 'heating_control_house18_' + self.config_entry.entry_id)
-                self._house18_state = validate_house18_state(await self._house18_store.async_load(), now)
+            if not hasattr(self, '_source_store'):
+                # The name of 2.13.1: both releases go on with the same stored source.
+                self._source_store = Store(self.hass, 1, LEGACY_STORE + self.config_entry.entry_id)
+                self._source_state = await self._async_read(
+                    self._source_store, lambda raw: validate_source_state(raw, now))
             if not hasattr(self, '_house_store'):
                 self._house_store = Store(self.hass, 1, 'heating_control_house_' + self.config_entry.entry_id)
-                self._house_state = validated_state(await self._house_store.async_load(), now)
+                self._house_state = await self._async_read(
+                    self._house_store, lambda raw: validated_state(raw, now))
             manual = validated_state(self._house_state, now).get('confirmed_manual', {})
             # Preserve the full schedule engine, including per-schedule presence
-            # and bathroom exceptions; merge ONLY mapped House18 devices.
+            # and bathroom exceptions; merge ONLY mapped source devices.
             config = dict(self.config)
             _, builders, scheduled = self._evaluate_schedules(
                 config, snapshot.diagnostics.now_time, snapshot.anyone_home,
@@ -509,12 +662,12 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                         entity: {'sensor': sensor, 'state': getattr(self.hass.states.get(sensor), 'state', None),
                                  'role': 'observation_only_not_counterfactual_load'}
                         for entity, sensor in total_model.get('power_sensors', {}).items()}
-                    # Commissioned adapter must not broaden the House18 writer scope.
+                    # Commissioned adapter must not broaden the source writer scope.
                     model_members = set(total_model.get('electric_entities', [])) | {total_model.get('gas_entity')}
                     requested = {e for table in (actual, cold) for e,d in table.items()
-                                 if e in HOUSE18_MEMBERS and d.should_be_active and d.hvac_mode == 'heat'}
-                    if (total_model.get('gas_entity') != HOUSE18_GAS or
-                            not model_members <= HOUSE18_MEMBERS or not requested <= model_members):
+                                 if e in self._source_profile.members and d.should_be_active and d.hvac_mode == 'heat'}
+                    if (total_model.get('gas_entity') != self._source_profile.gas or
+                            not model_members <= self._source_profile.members or not requested <= model_members):
                         total_proposal.update(reason='total_cost_scope_invalid', selected_source='gas',
                                               missing=['complete_commissioned_scope'])
                 except Exception:
@@ -530,162 +683,162 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                         relative_model, costs,
                         {e: d.as_dict() for e, d in actual.items()},
                         {sid: sd.as_dict() for sid, sd in snapshot.schedule_decisions.items()},
-                        gas_entity=HOUSE18_GAS,
+                        gas_entity=self._source_profile.gas,
                         disabled=set(config.get('disabled_devices', [])),
-                        electric_scope=set(HOUSE18_MEMBERS) - {HOUSE18_GAS})
+                        electric_scope=set(self._source_profile.members) - {self._source_profile.gas})
                 except Exception:
                     _LOGGER.exception('Active relative ratio model failed; gas safety fallback')
                     relative_proposal = {'mode':'active', 'selected_source':'gas',
                                          'reason':'relative_ratio_error', 'missing':['model_error']}
-            source, reason, next_state = select_house18(
+            source, reason, next_state = select_source(
                 config, self.hass.states, actual, cold, snapshot.diagnostics.outdoor_temp,
-                now, self._house18_state, total_proposal, relative_proposal)
-            held = {e: until for e, until in manual.items() if e in HOUSE18_MEMBERS}
-            source, reason, next_state = self._house18_unconfirmed_guard(
+                now, self._source_state, total_proposal, relative_proposal)
+            held = {e: until for e, until in manual.items() if e in self._source_profile.members}
+            source, reason, next_state = self._source_unconfirmed_guard(
                 source, reason, next_state, now, bool(held))
             if held:
                 reason = 'confirmed_manual_hold'
-                next_state = self._house18_state or {}
+                next_state = self._source_state or {}
                 source = next_state.get('source', 'legacy')
             desired = dict(actual)
             if source == 'gas':
-                for e in HOUSE18_MEMBERS & set(actual):
+                for e in self._source_profile.members & set(actual):
                     if e in cold and actual[e].hvac_mode is not None:
                         desired[e] = cold[e]
-            if next_state != self._house18_state:
-                await self._house18_store.async_save(next_state)
-            self._house18_state = next_state
+            if next_state != self._source_state:
+                await self._async_write(self._source_store, next_state)
+            self._source_state = next_state
             decisions = dict(desired)
             pending = []
             rooms_refuse = gas_refuses = False
             if held:
-                pending = list(HOUSE18_MEMBERS & set(actual))
+                pending = list(self._source_profile.members & set(actual))
             elif source == 'gas':
-                g = desired.get(HOUSE18_GAS)
-                if g and g.should_be_active and not self._house18_observed(g) and not (
-                        reason == 'electric_unconfirmed_gas_fallback' and self._house18_gas_covers(g)):
+                g = desired.get(self._source_profile.gas)
+                if g and g.should_be_active and not self._source_observed(g) and not (
+                        reason == 'electric_unconfirmed_gas_fallback' and self._source_gas_covers(g)):
                     # Confirm gas comfort setpoint before removing room heat.
-                    pending = [e for e in HOUSE18_MEMBERS if e != HOUSE18_GAS
+                    pending = [e for e in self._source_profile.members if e != self._source_profile.gas
                                and e in desired and not desired[e].should_be_active]
-                if (g and g.should_be_active and getattr(self, '_house18_late_setback', False)
-                        and now < getattr(self, '_house18_pause_until', 0)
-                        and self._house18_gas_lowered(config)):
+                if (g and g.should_be_active and getattr(self, '_source_late_setback', False)
+                        and now < getattr(self, '_source_pause_until', 0)
+                        and self._source_gas_lowered(config)):
                     # The refused setback landed after all, with the rooms off: send
                     # the comfort target once more instead of reading it as manual.
-                    self._house18_late_setback = False
-                    self._controller.note_missed(HOUSE18_GAS)
+                    self._source_late_setback = False
+                    self._controller.note_missed(self._source_profile.gas)
             elif source == 'electric':
-                rooms = [d for e, d in desired.items() if e in HOUSE18_MEMBERS
-                         and e != HOUSE18_GAS and d.should_be_active and d.hvac_mode == 'heat']
-                if rooms and not all(self._house18_observed(d) for d in rooms):
+                rooms = [d for e, d in desired.items() if e in self._source_profile.members
+                         and e != self._source_profile.gas and d.should_be_active and d.hvac_mode == 'heat']
+                if rooms and not all(self._source_observed(d) for d in rooms):
                     # Confirm scheduled rooms before existing gas-frost behavior.
-                    pending = [HOUSE18_GAS] if HOUSE18_GAS in desired else []
+                    pending = [self._source_profile.gas] if self._source_profile.gas in desired else []
                 # Only our own undelivered commands count. A manual change ends the
                 # delivery record, so it never counts as a refusal.
-                gas = desired.get(HOUSE18_GAS)
+                gas = desired.get(self._source_profile.gas)
                 gas_refuses = bool(rooms and gas and not gas.should_be_active
-                                   and self._controller.awaiting_delivery(HOUSE18_GAS))
+                                   and self._controller.awaiting_delivery(self._source_profile.gas))
                 rooms_refuse = any(
-                    not self._house18_observed(d) and self._controller.awaiting_delivery(d.entity_id)
+                    not self._source_observed(d) and self._controller.awaiting_delivery(d.entity_id)
                     for d in rooms)
             # Double heating: rooms heat or try to while gas still holds comfort.
-            self._house18_double_heating = bool(
-                (rooms_refuse or gas_refuses) and not self._house18_gas_lowered(config))
-            self._house18_gas_refuses = gas_refuses
+            self._source_double_heating = bool(
+                (rooms_refuse or gas_refuses) and not self._source_gas_lowered(config))
+            self._source_gas_refuses = gas_refuses
             for e in pending:
                 decisions[e] = replace(desired[e], hvac_mode=None)
-            previous = getattr(self, '_house18_previous_decisions', {})
-            changed = {e for e in HOUSE18_MEMBERS & set(decisions)
+            previous = getattr(self, '_source_previous_decisions', {})
+            changed = {e for e in self._source_profile.members & set(decisions)
                        if decisions[e] != previous.get(e)}
-            self._house18_planned_decisions = dict(decisions)
+            self._source_planned_decisions = dict(decisions)
             def target_record(entity, decision):
                 record = decision.as_dict()
                 frost = config.get(CONF_DEVICE_OFF_TEMPERATURES, {}).get(entity)
-                if entity == HOUSE18_GAS and decision.hvac_mode == 'off' and frost is not None:
+                if entity == self._source_profile.gas and decision.hvac_mode == 'off' and frost is not None:
                     record.update(hvac_mode='heat', target_temp=frost, off_semantics='frost_setpoint')
                 return record
             from .schedule_cost import shadow_cost
             try:
                 total_cost = shadow_cost(
-                    actual, cold, costs,
+                    actual, cold, costs, self._source_profile,
                     anyone_home=snapshot.anyone_home,
                     outdoor_temp=snapshot.diagnostics.outdoor_temp)
             except Exception:  # Shadow failures must never interrupt commissioned control.
-                _LOGGER.exception('House18 shadow total-cost diagnostics failed')
+                _LOGGER.exception('source shadow total-cost diagnostics failed')
                 total_cost = {'mode': 'shadow_only', 'reason': 'shadow_diagnostics_error',
-                              'dispatch_policy': 'existing_house18_policy'}
-            self._economic_diagnostics['house18'] = {
+                              'dispatch_policy': 'existing_profile_policy'}
+            self._economic_diagnostics['source'] = {
                 'schedule_total_cost': total_proposal if total_proposal is not None else total_cost,
                 'relative_heat_ratio': relative_proposal,
-                'profile_metadata': {'gas_entity': HOUSE18_GAS,
-                                     'electric_entities': sorted(HOUSE18_MEMBERS - {HOUSE18_GAS})},
+                'profile_metadata': {'gas_entity': self._source_profile.gas,
+                                     'electric_entities': sorted(self._source_profile.members - {self._source_profile.gas})},
                 'safety_limits': safety_limits(total_model if isinstance(total_model, dict) and
                                                total_model.get('mode') == 'active' else {}),
                 'outdoor_max_age_seconds': outdoor_max_age_seconds(
                     self.config, total_model if isinstance(total_model, dict) and
                     total_model.get('mode') == 'active' else {}),
-                'selected_source': source, 'reason': reason,
+                'selected_source': source, 'reason': reason, 'reason_text': describe(reason),
                 'actual_outdoor_band': snapshot.diagnostics.outdoor_temp_state,
                 'schedule_band': 'very_cold' if source == 'gas' else 'actual',
                 'partial_electric_coverage': True, 'estimated': True,
                 'gas_burner_status': 'not_inferred', 'pending_confirmation': pending,
                 'manual_until': held,
-                'desired': {e: target_record(e, d) for e, d in desired.items() if e in HOUSE18_MEMBERS},
-                'dispatch': {e: target_record(e, d) for e, d in decisions.items() if e in HOUSE18_MEMBERS},
+                'desired': {e: target_record(e, d) for e, d in desired.items() if e in self._source_profile.members},
+                'dispatch': {e: target_record(e, d) for e, d in decisions.items() if e in self._source_profile.members},
             }
             diagnostics = replace(snapshot.diagnostics, active_devices=sum(
                 d.should_be_active for d in desired.values()))
             return replace(snapshot, device_decisions=decisions, diagnostics=diagnostics), changed
 
-    def _house18_gas_lowered(self, config):
+    def _source_gas_lowered(self, config):
         """True once gas shows its configured frost target."""
-        state = self.hass.states.get(HOUSE18_GAS)
-        frost = config.get(CONF_DEVICE_OFF_TEMPERATURES, {}).get(HOUSE18_GAS)
+        state = self.hass.states.get(self._source_profile.gas)
+        frost = config.get(CONF_DEVICE_OFF_TEMPERATURES, {}).get(self._source_profile.gas)
         try:
             return state.state == 'off' or (
                 frost is not None and float(state.attributes.get('temperature')) <= frost + .5)
         except (AttributeError, TypeError, ValueError):
             return False
 
-    def _house18_gas_covers(self, decision):
+    def _source_gas_covers(self, decision):
         """Gas shows at least its comfort target, also if it refused a lower one."""
-        state = self.hass.states.get(HOUSE18_GAS)
+        state = self.hass.states.get(self._source_profile.gas)
         try:
             return (state.state == decision.hvac_mode and
                     float(state.attributes.get('temperature')) >= decision.target_temp - .5)
         except (AttributeError, TypeError, ValueError):
             return False
 
-    def _house18_unconfirmed_guard(self, source, reason, next_state, now, manual):
+    def _source_unconfirmed_guard(self, source, reason, next_state, now, manual):
         """Bound the time that gas and rooms heat together.
 
         If a room never confirms, gas may not be lowered; if gas refuses its frost
         target it stays at comfort. Either way both would heat on.
-        After HOUSE18_UNCONFIRMED_LIMIT the safe source (gas, which covers all
-        rooms) takes over for HOUSE18_UNCONFIRMED_PAUSE; then electric may retry.
+        After SOURCE_UNCONFIRMED_LIMIT the safe source (gas, which covers all
+        rooms) takes over for SOURCE_UNCONFIRMED_PAUSE; then electric may retry.
         Only undelivered commands count, so manual changes are left alone.
         """
         if manual or source != 'electric':
-            self._house18_double_since = None
+            self._source_double_since = None
             return source, reason, next_state
-        if now >= getattr(self, '_house18_pause_until', 0):
-            if not getattr(self, '_house18_double_heating', False):
-                self._house18_double_since = None
+        if now >= getattr(self, '_source_pause_until', 0):
+            if not getattr(self, '_source_double_heating', False):
+                self._source_double_since = None
                 return source, reason, next_state
-            since = getattr(self, '_house18_double_since', None)
+            since = getattr(self, '_source_double_since', None)
             if since is None:
-                since = self._house18_double_since = now
-            if now - since < HOUSE18_UNCONFIRMED_LIMIT:
+                since = self._source_double_since = now
+            if now - since < SOURCE_UNCONFIRMED_LIMIT:
                 return source, reason, next_state
             _LOGGER.warning("Gas and rooms kept heating together; gas takes over for a while")
-            self._house18_pause_until = now + HOUSE18_UNCONFIRMED_PAUSE
-            self._house18_late_setback = getattr(self, '_house18_gas_refuses', False)
-            self._house18_double_since = None
-        saved = self._house18_state or {}
+            self._source_pause_until = now + SOURCE_UNCONFIRMED_PAUSE
+            self._source_late_setback = getattr(self, '_source_gas_refuses', False)
+            self._source_double_since = None
+        saved = self._source_state or {}
         since = saved.get('since', now) if saved.get('source') == 'gas' else now
         return 'gas', 'electric_unconfirmed_gas_fallback', {'source': 'gas', 'since': since}
 
-    def _house18_observed(self, decision):
+    def _source_observed(self, decision):
         """HVAC and target acknowledgement only; never burner/output proof."""
         state = self.hass.states.get(decision.entity_id)
         if state is None or state.state != decision.hvac_mode:
@@ -712,7 +865,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         async with lock:
             if not hasattr(self, '_house_store'):
                 self._house_store = Store(self.hass, 1, 'heating_control_house_' + self.config_entry.entry_id)
-                self._house_state = validated_state(await self._house_store.async_load(), time.time())
+                self._house_state = await self._async_read(
+                    self._house_store, lambda raw: validated_state(raw, time.time()))
             state = validated_state(self._house_state, time.time())
             manual = state.setdefault('confirmed_manual', {})
             if duration_seconds:
@@ -724,8 +878,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             self._house_state = state
             command_lock = self._controller.__dict__.setdefault('_command_lock', asyncio.Lock())
             async with command_lock:
-                members = (HOUSE18_MEMBERS if self.config.get('house18_economic_control') is True
-                           and entity_id in HOUSE18_MEMBERS else [entity_id])
+                members = (self._source_profile.members if self.config.get(SOURCE_ENABLED) is True
+                           and entity_id in self._source_profile.members else [entity_id])
                 self._controller.clear_history(members)
                 self._controller.forget_undelivered(members)
             lane = self.__dict__.get('_follower_lane')
@@ -751,8 +905,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             return  # never combine the pair actuator and house reconciliation
         if not hasattr(self, '_house_store'):
             self._house_store = Store(self.hass, 1, 'heating_control_house_' + self.config_entry.entry_id)
-            saved = await self._house_store.async_load()
-            self._house_state = validated_state(saved, time.time())
+            self._house_state = await self._async_read(
+                self._house_store, lambda raw: validated_state(raw, time.time()))
         decisions = snapshot.device_decisions
         gas = self.config.get('house_gas_entity')
         if gas not in decisions:
@@ -822,8 +976,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         """
         mode = self.config.get('source_selection_mode', 'legacy_temperature')
         self._economic_diagnostics = {'mode': mode, 'zones': {}}
-        if self.config.get('house18_economic_control') is True:
-            self._economic_diagnostics['reason'] = 'house18_gas_backed_profile_no_pair_dispatch'
+        if self.config.get(SOURCE_ENABLED) is True:
+            self._economic_diagnostics['reason'] = 'gas_backed_profile_no_pair_dispatch'
             return snapshot, set()
         if mode not in ('observe', 'economic'):
             return snapshot, set()  # No prices or storage required in disabled mode.
@@ -841,8 +995,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         if mode == 'economic' and self._economic_store is None:
             self._economic_store = Store(self.hass, 1, 'heating_control_economic_' + self.config_entry.entry_id)
         if mode == 'economic' and self._economic_state is None:
-            stored = await self._economic_store.async_load()
-            self._economic_state = stored if isinstance(stored, dict) else {}
+            self._economic_state = await self._async_read(
+                self._economic_store, lambda raw: raw if isinstance(raw, dict) else {})
             saved_off = self._economic_state.get('_off_at')
             if isinstance(saved_off, dict):  # minimum-off protection must survive restarts
                 for e, ts in saved_off.items():
@@ -1038,7 +1192,14 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             # Resetting history would cause ALL devices to receive commands
             # even when their target state hasn't changed, creating long
             # delays (5s settle + 2s final per device).
-            return (True, False)
+            # A real event in the same minute still counts: it would be lost otherwise.
+            band, previous = (snapshot.diagnostics.outdoor_temp_state,
+                              getattr(self, '_previous_outdoor_temp_state', None))
+            event = (
+                self._previous_presence_state is not None
+                and snapshot.anyone_home != self._previous_presence_state
+            ) or (previous is not None and band != 'unavailable' and band != previous)
+            return (True, event)
 
         if (
             self._previous_schedule_states is None
@@ -1074,12 +1235,6 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             return (True, True)
 
         for schedule_id, decision in snapshot.schedule_decisions.items():
-            current_state = (
-                decision.is_active,
-                decision.hvac_mode,
-                decision.target_temp,
-                decision.target_fan,
-            )
             previous_state = self._previous_schedule_states.get(schedule_id)
 
             if previous_state is None:
@@ -1188,6 +1343,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         if self._timed_out_devices or self._update_cycle_timed_out:
             watchdog_status = "timeout"  # Timeout overrides all other statuses
 
+        costs = device_costs(self.config, self.hass.states)
         # Create enriched diagnostics
         enriched_diagnostics = DiagnosticsSnapshot(
             now_time=snapshot.diagnostics.now_time,
@@ -1205,8 +1361,18 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             watchdog_status=watchdog_status,
             outdoor_temp=snapshot.diagnostics.outdoor_temp,
             outdoor_temp_state=snapshot.diagnostics.outdoor_temp_state,
-            thermal_costs=device_costs(self.config, self.hass.states),
+            thermal_costs=costs,
             source_selection=self._economic_diagnostics,
+            input_issues=tuple(input_issues(
+                self.config, self.hass.states, costs, time.time(),
+                getattr(self, '_previous_outdoor_temp_state', None),
+                outdoor_ok=snapshot.diagnostics.outdoor_temp is not None,
+                band_at=getattr(self, '_band_at', None), zone=dt_util.DEFAULT_TIME_ZONE,
+                presence_assumed=getattr(self, '_presence_assumed', False),
+                remembered=self._remembered_trackers())),
+            outdoor_missing_long=bool(
+                self.config.get(CONF_OUTDOOR_TEMP_SENSOR) and snapshot.diagnostics.outdoor_temp is None
+                and time.time() - (getattr(self, '_band_at', None) or self._economic_started) >= LONG_OUTAGE),
         )
 
         # Return new snapshot with enriched diagnostics
@@ -1391,7 +1557,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
     def _calculate_heating_state(self) -> HeatingStateSnapshot:
         """Calculate the current heating state based on configuration."""
         config = self.config
-        now = datetime.now()
+        now = datetime.now(dt_util.DEFAULT_TIME_ZONE)  # Home Assistant's zone, not the system's
         now_hm = now.strftime("%H:%M")
 
         tracker_states, anyone_home, everyone_away = self._resolve_presence(config)
@@ -1417,7 +1583,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             now_hm,
         )
 
-        if config.get('house18_economic_control') is not True:
+        if config.get(SOURCE_ENABLED) is not True:
             device_decisions = apply_price_gate(
                 config, self.hass.states, device_decisions
             )
@@ -1455,37 +1621,23 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             # Presence tracking disabled; assume occupants are home so schedules remain eligible.
             return {}, True, False
 
-        tracker_states: Dict[str, bool] = {}
-        for tracker in tracker_entities:
-            tracker_states[tracker] = self._is_tracker_home(tracker)
-
+        values = {tracker: self._tracker_value(tracker) for tracker in tracker_entities}
+        tracker_states: Dict[str, bool] = {t: value is True for t, value in values.items()}
         anyone_home = any(tracker_states.values())
+        self._presence_assumed = False
+        if (not anyone_home and None in values.values() and '_trackers_reported' in self.__dict__
+                and not self._trackers_reported.intersection(tracker_entities)):
+            # Nobody has reported since the start and nothing recent is known. Too warm
+            # for some minutes is better than a cold house with people in it.
+            anyone_home = self._presence_assumed = True
         everyone_away = not anyone_home
 
         return tracker_states, anyone_home, everyone_away
 
-    def _is_tracker_home(self, entity_id: Optional[str]) -> bool:
-        """Return True if the given tracker entity is in STATE_HOME."""
-        if not entity_id:
-            _LOGGER.debug("Tracker entity_id is empty or None")
-            return False
-
-        state: Optional[State] = self.hass.states.get(entity_id)
-        if not state:
-            _LOGGER.debug(
-                "Tracker %s has no state object (entity may not exist)", entity_id
-            )
-            return False
-
-        is_home = state.state == STATE_HOME
-        _LOGGER.debug(
-            "Tracker %s state='%s', STATE_HOME='%s', is_home=%s",
-            entity_id,
-            state.state,
-            STATE_HOME,
-            is_home,
-        )
-        return is_home
+    def _remembered_trackers(self) -> frozenset:
+        """Trackers whose last known answer is in use because they are silent since the start."""
+        return frozenset(e for e in self.__dict__.get('_tracker_memory') or ()
+                         if not usable(self.hass.states.get(e)) and self._tracker_value(e) is not None)
 
     @staticmethod
     def _resolve_outdoor_temp_thresholds(config: Dict[str, Any]) -> Tuple[float, float, float]:
@@ -1582,6 +1734,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             return self._handle_unavailable_outdoor_temp(sensor_entity, state.state, "implausible")
 
         self._outdoor_temp_fault_active = False
+        self._band_at = time.time()
 
         # Schmitt trigger logic with hysteresis
         previous_state = self._previous_outdoor_temp_state
@@ -1740,6 +1893,12 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                     )
                     continue
                 usable_tracker_state_values[tracker] = state_value
+                self._tracker_value(tracker)
+            for tracker in valid_schedule_trackers:
+                if tracker not in usable_tracker_state_values:
+                    remembered = self._tracker_value(tracker)
+                    if remembered is not None:
+                        usable_tracker_state_values[tracker] = STATE_HOME if remembered else 'not_home'
 
             # Log warning if trackers were specified but all are invalid
             if valid_schedule_trackers and not usable_tracker_state_values:
@@ -2083,7 +2242,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         """Validate and persist the active relative heat-ratio policy.
 
         Only provided fields are changed; existing values are preserved. Enabling
-        the policy requires the commissioned House18 adapter (the only writer
+        the policy requires the commissioned source adapter (the only writer
         scope this heuristic is authorized to dispatch within).
         """
         from .relative_ratio import validate as validate_relative_ratio
@@ -2105,7 +2264,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             validated = validate_relative_ratio(current)
         except (ValueError, TypeError) as err:
             raise ValueError(str(err)) from err
-        if validated.get("mode") == "active" and source.get("house18_economic_control") is not True:
+        if validated.get("mode") == "active" and source.get(SOURCE_ENABLED) is not True:
             raise ValueError("requires_commissioned_adapter")
 
         update_kwargs: Dict[str, Dict] = {}

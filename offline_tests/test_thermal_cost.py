@@ -2,7 +2,7 @@ import importlib.util
 from pathlib import Path
 import sys
 import unittest
-spec = importlib.util.spec_from_file_location('thermal_cost', Path(__file__).parents[1] / 'custom_components/heating_control/thermal_cost.py')
+spec = importlib.util.spec_from_file_location('thermal_cost', Path(__file__).parents[1] / 'offline_tests/thermal_cost.py')
 m = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = m
 spec.loader.exec_module(m)

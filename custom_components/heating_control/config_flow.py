@@ -50,10 +50,8 @@ from .const import (
     DOMAIN,
     HVAC_MODE_OPTIONS,
     TEMP_CONDITION_COLD,
-    TEMP_CONDITION_MILD,
     TEMP_CONDITION_ALWAYS,
     TEMP_CONDITION_OPTIONS,
-    TEMP_CONDITION_WARM,
     TEMPERATURE_MAX,
     TEMPERATURE_MIN,
     TEMPERATURE_STEP,
@@ -247,7 +245,7 @@ class HeatingControlConfigFlow(EconomicsFlowMixin, config_entries.ConfigFlow, do
     """Handle a config flow for Heating Control."""
 
     VERSION = 2
-    MINOR_VERSION = 4
+    MINOR_VERSION = 5
 
     def __init__(self):
         """Initialize the config flow state containers."""
@@ -1177,7 +1175,7 @@ class HeatingControlOptionsFlow(EconomicsFlowMixin, config_entries.OptionsFlow):
         schedule_info_parts = [
             f"**Editing schedule: {current_schedule.get(CONF_SCHEDULE_NAME, 'Unnamed')}**",
             "",
-            f"**Current Configuration:**",
+            "**Current Configuration:**",
             f"- Start Time: {current_schedule.get(CONF_SCHEDULE_START, DEFAULT_SCHEDULE_START)}",
             f"- HVAC Mode (Home): {current_schedule.get(CONF_SCHEDULE_HVAC_MODE, DEFAULT_SCHEDULE_HVAC_MODE).title()}",
             f"- Temperature (Home): {current_schedule.get(CONF_SCHEDULE_TEMPERATURE, DEFAULT_SCHEDULE_TEMPERATURE)}°C",

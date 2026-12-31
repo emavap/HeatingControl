@@ -187,7 +187,7 @@ def evaluate(model, costs, requested, schedule_decisions, *, gas_entity,
             return result
         # No omitted unpriced resistance: an eligible non-away active electric
         # heat request inside the authorized scope that is absent from
-        # zone_groups would still be dispatched by the House18 adapter while its
+        # zone_groups would still be dispatched by the source control while its
         # economics were silently ignored. Fail safe instead.
         unmapped = sorted(
             entity for entity in scope

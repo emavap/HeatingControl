@@ -16,7 +16,7 @@ def age(rt, seconds, field='last_updated'):
 
 
 def reason(rt):
-    return rt[0]._economic_diagnostics['house18']['reason']
+    return rt[0]._economic_diagnostics['source']['reason']
 
 
 @pytest.mark.parametrize('cfg,expected', [
@@ -57,7 +57,7 @@ async def test_default_boundary_unchanged(runtime, seconds, stale):
     age(runtime, seconds)
     await cycle(runtime)
     assert (reason(runtime) == STALE) is stale
-    assert runtime[0]._economic_diagnostics['house18']['outdoor_max_age_seconds'] == 7200
+    assert runtime[0]._economic_diagnostics['source']['outdoor_max_age_seconds'] == 7200
 
 
 @pytest.mark.asyncio
@@ -70,7 +70,7 @@ async def test_custom_4h(runtime, seconds, stale):
     age(runtime, seconds)
     await cycle(runtime)
     assert (reason(runtime) == STALE) is stale
-    assert c._economic_diagnostics['house18']['outdoor_max_age_seconds'] == 14400
+    assert c._economic_diagnostics['source']['outdoor_max_age_seconds'] == 14400
 
 
 @pytest.mark.asyncio
@@ -101,7 +101,7 @@ def _flow():
                              'price_policies': {'x': {'mode': 'fixed_declared'}}}
     async def next_step(): return {'type': 'next'}
     flow.async_step_gas_conversion = next_step
-    base = {'house18_economic_control': True, 'source_selection_mode': 'legacy_temperature',
+    base = {'source_control_enabled': True, 'source_selection_mode': 'legacy_temperature',
             'gas_price_entity': 'sensor.gas', 'electricity_price_entity': 'sensor.elec'}
     return flow, base
 

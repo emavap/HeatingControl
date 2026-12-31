@@ -14,6 +14,15 @@ FIX = Path(__file__).parent / "fixtures"
 NOW = datetime(2026, 12, 7, 13, 45, 30, tzinfo=timezone.utc)
 
 
+# Entered models of a synthetic installation; the integration itself knows no devices.
+MODELS = {
+    "climate.gas_boiler": {"heat_source": "gas", "efficiency": 0.90, "coverage": "House"},
+    "climate.bathroom_heater": {"heat_source": "electric_resistance", "efficiency": 1.0, "coverage": "Bathroom"},
+    **{entity: {"heat_source": "heat_pump", "cop_curve": ol.DEFAULT_COP_CURVE, "cop_source": "assumed curve",
+                "cop_uncertainty": 0.25, "coverage": entity}
+       for entity in ("climate.office_heat_pump", "climate.master_heat_pump", "climate.living_heat_pump")},
+}
+
 def st(entity, state, attributes, updated=NOW):
     return SimpleNamespace(
         entity_id=entity,
@@ -396,7 +405,7 @@ def test_missing_cop_never_invents_performance():
 
 def test_all_five_installation_devices_and_unknown_are_preserved():
     cfg = {
-        "climate_devices": list(ol.INSTALLATION_PREVIEW_MODELS) + ["climate.unknown"]
+        "outlook_devices": MODELS, "climate_devices": list(MODELS) + ["climate.unknown"]
     }
     out = ol.build_outlook(cfg, prod_states(), NOW, outdoor_temp=4)
     assert len(out["devices"]) == 6
@@ -527,7 +536,7 @@ def test_alignment_never_interpolates_across_large_gaps_and_handles_dst():
 def test_cop_varies_per_interval_with_forecast_temperature():
     pts = [(H0 + timedelta(hours=h), t) for h, t in enumerate((-7.0, 2.0, 7.0, 12.0))]
     w = ol.parse_weather_forecast(hourly(pts), "weather.test", "°C", NOW)
-    cfg = {"climate_devices": ["climate.aircokitchen_aircokitchen", "climate.black_heater", "climate.thermostat_hc1"]}
+    cfg = {"outlook_devices": MODELS, "climate_devices": ["climate.living_heat_pump", "climate.bathroom_heater", "climate.gas_boiler"]}
     out = ol.build_outlook(cfg, prod_states(), NOW, outdoor_temp=3.0, weather=w)
     hp = out["devices"][0]
     first, later = hp["cop"][0], hp["cop"][8]
@@ -540,13 +549,13 @@ def test_cop_varies_per_interval_with_forecast_temperature():
 
 
 def test_missing_forecast_keeps_gas_and_resistance_visible():
-    cfg = {"climate_devices": list(ol.INSTALLATION_PREVIEW_MODELS)}
+    cfg = {"climate_devices": list(MODELS), "outlook_devices": MODELS}
     out = ol.build_outlook(cfg, prod_states(), NOW, outdoor_temp=4.0, weather=None)
     by = {d["entity"]: d for d in out["devices"]}
-    gas, res = by["climate.thermostat_hc1"], by["climate.black_heater"]
+    gas, res = by["climate.gas_boiler"], by["climate.bathroom_heater"]
     assert gas["status"] == "estimate" and gas["costs"][5] is not None
     assert res["status"] == "estimate" and res["costs"][5] is not None
-    hp = by["climate.aircokitchen_aircokitchen"]
+    hp = by["climate.living_heat_pump"]
     assert hp["status"] in ("partial", "unknown")
     assert out["status"] == "partial"  # not wholly unavailable
     # only the slot covering now may use the current reading; the future stays unknown
@@ -555,7 +564,7 @@ def test_missing_forecast_keeps_gas_and_resistance_visible():
 
 
 def test_summary_cheapest_qualified_with_overlap_flag():
-    cfg = {"climate_devices": list(ol.INSTALLATION_PREVIEW_MODELS)}
+    cfg = {"climate_devices": list(MODELS), "outlook_devices": MODELS}
     out = ol.build_outlook(cfg, prod_states(), NOW, outdoor_temp=4.0, weather=flat_weather(4.0))
     s = out["summary"]
     assert s["cheapest"]["entity"] in out["summary"]["ranking"]
@@ -563,12 +572,12 @@ def test_summary_cheapest_qualified_with_overlap_flag():
     assert "coverage" in s["cheapest"] and isinstance(s["overlap"], bool)
     # known costs only qualify
     out = ol.build_outlook(cfg, prod_states(), NOW, outdoor_temp=None, weather=None)
-    assert "climate.aircokitchen_aircokitchen" not in out["summary"]["ranking"]
+    assert "climate.living_heat_pump" not in out["summary"]["ranking"]
 
 
 def test_negative_prices_and_out_of_curve_temperature_are_unknown_not_clamped():
     w = {"status": "ok", "points": [(int(H0.timestamp()) - 3600, -20.0), (int(H0.timestamp()) + 7 * 3600, -20.0)]}
-    cfg = {"climate_devices": ["climate.aircokitchen_aircokitchen", "climate.black_heater"]}
+    cfg = {"outlook_devices": MODELS, "climate_devices": ["climate.living_heat_pump", "climate.bathroom_heater"]}
     out = ol.build_outlook(cfg, prod_states(), NOW, outdoor_temp=-20.0, weather=w)
     hp = out["devices"][0]
     assert hp["status"] == "unknown" and hp["reason"] == "outdoor_outside_cop_curve"
@@ -587,7 +596,7 @@ def test_resolve_weather_entity_never_guesses():
 
 
 def test_attribute_payload_with_five_devices_and_graph_data_stays_compact():
-    cfg = {"climate_devices": list(ol.INSTALLATION_PREVIEW_MODELS)}
+    cfg = {"climate_devices": list(MODELS), "outlook_devices": MODELS}
     out = ol.build_outlook(cfg, prod_states(), NOW, outdoor_temp=4.0, weather=flat_weather(4.0))
     raw = json.dumps(out)
     assert len(raw) < 70000, len(raw)
@@ -611,7 +620,7 @@ async def test_sensor_fetches_hourly_forecast_via_service_and_caches():
     hass = SimpleNamespace(states=states, services=Services(), config=SimpleNamespace(time_zone="Europe/Brussels"))
     obj = sens.HeatingOutlookSensor.__new__(sens.HeatingOutlookSensor)
     obj.hass = hass
-    obj.coordinator = SimpleNamespace(config={"climate_devices": ["climate.black_heater"]}, data=None)
+    obj.coordinator = SimpleNamespace(config={"outlook_devices": MODELS, "climate_devices": ["climate.bathroom_heater"]}, data=None)
     obj._weather_raw = None
     obj._weather_next_try = None
     obj._outlook = {}
@@ -646,7 +655,7 @@ def test_frontend_shared_graph_checks(tmp_path):
         pytest.skip("node not available")
     pts = [(H0 + timedelta(hours=h), 2.0 + (h % 12) * 0.8) for h in range(-1, 60)]
     w = ol.parse_weather_forecast(hourly(pts), "weather.test", "°C", NOW)
-    cfg = {"climate_devices": list(ol.INSTALLATION_PREVIEW_MODELS)}
+    cfg = {"climate_devices": list(MODELS), "outlook_devices": MODELS}
     out = ol.build_outlook(cfg, prod_states(), NOW, outdoor_temp=2.4, weather=w)
     path = tmp_path / "attrs.json"
     path.write_text(json.dumps(out))
@@ -702,7 +711,7 @@ def test_current_reading_anchors_the_stretch_before_the_first_hourly_point():
 
 
 def test_gas_device_uses_external_price_bounds_not_a_point_value():
-    cfg = {"climate_devices": ["climate.thermostat_hc1"]}
+    cfg = {"outlook_devices": MODELS, "climate_devices": ["climate.gas_boiler"]}
     out = ol.build_outlook(cfg, prod_states(), NOW, outdoor_temp=4.0, weather=flat_weather(4.0))
     gas = out["devices"][0]
     fixture = json.loads((FIX / "prod-gas-price.json").read_text())["attributes"]
@@ -719,7 +728,7 @@ def test_heat_pump_bounds_follow_cop_uncertainty_and_stay_ordered_for_negative_p
         for item in attrs["data"]:
             if datetime.fromisoformat(item["start"]) < NOW + timedelta(hours=2):
                 item["price"] = -0.12
-    cfg = {"climate_devices": ["climate.aircokitchen_aircokitchen"]}
+    cfg = {"outlook_devices": MODELS, "climate_devices": ["climate.living_heat_pump"]}
     s = prod_states(mutate=negative)
     out = ol.build_outlook(cfg, s, NOW, outdoor_temp=7.0, weather=flat_weather(7.0))
     hp = out["devices"][0]
@@ -731,11 +740,11 @@ def test_heat_pump_bounds_follow_cop_uncertainty_and_stay_ordered_for_negative_p
 
 
 def test_summary_is_indeterminate_when_gas_and_heat_pump_bands_overlap():
-    cfg = {"climate_devices": ["climate.thermostat_hc1", "climate.aircokitchen_aircokitchen"]}
+    cfg = {"outlook_devices": MODELS, "climate_devices": ["climate.gas_boiler", "climate.living_heat_pump"]}
     out = ol.build_outlook(cfg, prod_states(), NOW, outdoor_temp=4.0, weather=flat_weather(4.0))
     s = out["summary"]
     rows = {d["entity"]: d["costs"][s["slot"]] for d in out["devices"]}
-    gas_band, hp_band = rows["climate.thermostat_hc1"], rows["climate.aircokitchen_aircokitchen"]
+    gas_band, hp_band = rows["climate.gas_boiler"], rows["climate.living_heat_pump"]
     overlapping = hp_band[1] <= gas_band[2] and gas_band[1] <= hp_band[2]
     assert s["overlap"] is True if overlapping else s["overlap"] is False
     assert overlapping  # at 4 C the real bands overlap, so no clear winner may be claimed
@@ -743,7 +752,7 @@ def test_summary_is_indeterminate_when_gas_and_heat_pump_bands_overlap():
 
 def test_current_reading_provenance_is_published_for_the_label():
     out = ol.build_outlook(
-        {"climate_devices": ["climate.black_heater"]}, prod_states(), NOW, outdoor_temp=2.4,
+        {"outlook_devices": MODELS, "climate_devices": ["climate.bathroom_heater"]}, prod_states(), NOW, outdoor_temp=2.4,
         weather=flat_weather(2.4),
         outdoor_source={"entity": "sensor.outdoor_temperature", "platform": "template", "matches_weather_current": True},
     )
@@ -770,7 +779,7 @@ async def test_weather_periodic_refresh_and_stale_forecast_simulated(monkeypatch
     states["weather.test"] = st("weather.test", "cloudy", {"supported_features": 3, "temperature_unit": "°C"})
     hass = SimpleNamespace(states=states, services=Services(), config=SimpleNamespace(time_zone="UTC"))
     obj = sens.HeatingOutlookSensor.__new__(sens.HeatingOutlookSensor)
-    obj.hass, obj.coordinator = hass, SimpleNamespace(config={"climate_devices": ["climate.aircokitchen_aircokitchen", "climate.thermostat_hc1"]}, data=None)
+    obj.hass, obj.coordinator = hass, SimpleNamespace(config={"outlook_devices": MODELS, "climate_devices": ["climate.living_heat_pump", "climate.gas_boiler"]}, data=None)
     obj._weather_raw = obj._weather_next_try = obj._weather_task = None
     obj._outlook = {}
     obj.async_write_ha_state = lambda: None
@@ -797,6 +806,6 @@ async def test_weather_periodic_refresh_and_stale_forecast_simulated(monkeypatch
     assert stale["status"] == "unavailable" and stale["reason"] == "weather_forecast_stale"
     out = ol.build_outlook(obj.coordinator.config, states, NOW, outdoor_temp=None, weather=stale)
     by = {d["entity"]: d for d in out["devices"]}
-    assert by["climate.thermostat_hc1"]["status"] == "estimate"  # gas stays visible
-    assert by["climate.aircokitchen_aircokitchen"]["status"] in ("unknown", "partial")
+    assert by["climate.gas_boiler"]["status"] == "estimate"  # gas stays visible
+    assert by["climate.living_heat_pump"]["status"] in ("unknown", "partial")
     assert out["status"] == "partial"

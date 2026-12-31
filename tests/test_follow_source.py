@@ -10,7 +10,7 @@ import pytest
 
 from custom_components.heating_control import follow_source as fs
 from custom_components.heating_control.controller import ClimateController
-from custom_components.heating_control.house18 import GAS, MEMBERS, ROOMS
+from bench.profile import GAS, MEMBERS, ROOMS, PROFILE
 from tests.conftest import DummyHass, DummyState
 from tests.test_calculate_heating_state import freeze_time, make_coordinator
 
@@ -62,13 +62,13 @@ def sched(id, entity, start, end, home, away, band='always', mode='heat'):
 
 def configuration(**extra):
     return {
-        'house18_economic_control': True, 'source_selection_mode': 'legacy_temperature',
+        'source_control_enabled': True, **PROFILE, 'source_selection_mode': 'legacy_temperature',
         'climate_devices': [W, GAS, L],  # follower first: worst case for isolation
         'automatic_heating_enabled': True, 'device_trackers': ['device_tracker.home'],
         'outdoor_temp_sensor': 'sensor.weather', 'outdoor_temp_very_cold_threshold': 5,
         'outdoor_temp_threshold': 18, 'outdoor_temp_cool_threshold': 25,
         'device_off_temperatures': {GAS: 10},
-        'house18_min_dwell_seconds': 1800, 'house18_confirm_savings_seconds': 300,
+        'source_min_dwell_seconds': 1800, 'source_confirm_savings_seconds': 300,
         'relative_heat_ratio': {'mode': 'active', 'zone_groups': {L: '1'}},
         'device_economics': {GAS: {'heat_source': 'gas', 'efficiency': .9},
                              L: {'heat_source': 'heat_pump', 'cop': 3}},
@@ -117,8 +117,8 @@ class Rig:
         c._controller = ClimateController(self.hass, settle_seconds=0, final_settle=0,
                                           device_off_temperatures={GAS: 10})
         async def save(data): self.saved = copy.deepcopy(data)
-        c._house18_store = SimpleNamespace(async_save=save)
-        c._house18_state = copy.deepcopy(self.saved)
+        c._source_store = SimpleNamespace(async_save=save)
+        c._source_state = copy.deepcopy(self.saved)
         c._house_store, c._house_state = SimpleNamespace(async_save=AsyncMock()), {}
         c._add_watchdog_diagnostics = lambda s: s
         c.async_request_refresh = AsyncMock()
@@ -163,7 +163,7 @@ class Rig:
 
     @property
     def source(self):
-        return self.c._economic_diagnostics['house18']['selected_source']
+        return self.c._economic_diagnostics['source']['selected_source']
 
     def sent(self):
         calls = self.devices.of(W)
@@ -206,7 +206,7 @@ def test_settings_scope_and_defaults():
     assert fs.settings(MappingProxyType(configuration())).devices == (W,)
     everything = configuration(**{fs.DEVICES_KEY: [W, W, 'climate.unmanaged', 5, *MEMBERS]})
     assert fs.settings(everything).devices == (W,)
-    assert not fs.settings(configuration(house18_economic_control=False)).active
+    assert not fs.settings(configuration(source_control_enabled=False)).active
     assert not fs.settings(configuration(**{fs.ENABLED_KEY: 'yes'})).active
     assert not fs.settings(configuration(**{fs.DEVICES_KEY: 'climate.x'})).active
 
@@ -334,7 +334,7 @@ async def test_legacy_and_cooling_keep_schedule(rig):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', [
-    {fs.ENABLED_KEY: False}, {fs.DEVICES_KEY: []}, {'house18_economic_control': False}])
+    {fs.ENABLED_KEY: False}, {fs.DEVICES_KEY: []}, {'source_control_enabled': False}])
 async def test_inactive_feature_matches_config_without_the_options(rig, change):
     traces = []
     for active in (True, False):
@@ -342,8 +342,8 @@ async def test_inactive_feature_matches_config_without_the_options(rig, change):
         if not active:
             for k in (fs.ENABLED_KEY, fs.DEVICES_KEY, fs.FLOOR_KEY):
                 r.c.config_entry.data.pop(k)
-            if 'house18_economic_control' in change:
-                r.c.config_entry.data['house18_economic_control'] = False
+            if 'source_control_enabled' in change:
+                r.c.config_entry.data['source_control_enabled'] = False
         r.prices(elec=.10)
         await r.run(35)
         r.clock(22)
@@ -502,7 +502,7 @@ async def test_slow_write_then_quick_reversal_still_sends_the_final_target(rig, 
     assert r.target() == 17  # 19 is still travelling
     r.c._follower_lane._restored_at = None
     r.prices(elec=.10)
-    r.c._house18_state = {}
+    r.c._source_state = {}
     await r.cycle(drain=False)
     await r.c._follower_lane.async_drain()
     assert r.source == 'electric'
@@ -594,7 +594,7 @@ async def _profile_trace(rig, follower=None, **extra):
         await r.cycle()
         trace += [(i, c) for c in r.devices.calls if c[0] in MEMBERS]
         r.devices.calls.clear()
-        diag.append(copy.deepcopy(r.c._economic_diagnostics['house18']))
+        diag.append(copy.deepcopy(r.c._economic_diagnostics['source']))
     return trace, diag
 
 
@@ -708,11 +708,11 @@ async def test_retired_lane_sends_nothing(rig):
 def _flow(**stored):
     from custom_components.heating_control.config_flow import HeatingControlConfigFlow
     flow = HeatingControlConfigFlow()
-    flow._global_settings = {'unknown': {'keep': 1}, 'price_policies': {}, **stored}
+    flow._global_settings = {**PROFILE, 'unknown': {'keep': 1}, 'price_policies': {}, **stored}
     flow._selected_climate_entities = [W, GAS, L]
     async def next_step(): return {'type': 'next'}
     flow.async_step_gas_conversion = next_step
-    return flow, {'house18_economic_control': True, 'gas_price_entity': 'sensor.g',
+    return flow, {'source_control_enabled': True, 'gas_price_entity': 'sensor.g',
                   'electricity_price_entity': 'sensor.e'}
 
 
@@ -827,7 +827,7 @@ async def test_manual_change_during_a_slow_command_stands(rig, monkeypatch, seco
         await real(0)
     r.sent()
     r.prices(elec=.10)
-    r.c._house18_state = {}
+    r.c._source_state = {}
     monkeypatch.setattr(asyncio, 'sleep', sleep)
     await r.cycle()
     assert r.source == 'electric' and r.target() == 21

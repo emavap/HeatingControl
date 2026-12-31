@@ -3,11 +3,11 @@
 Schedules identify comfort requests, NOT thermal loads. Without matched loads,
 rebound and partial-coverage valuation, even a plausible EUR/hour is misleading.
 """
-from .house18 import GAS, ROOMS, MEMBERS, finite
+from .source_profile import finite
 from .price_gate import _gas_low_bound, _conservative_electric_cost
 
 
-def shadow_cost(actual, cold, costs, *, anyone_home, outdoor_temp):
+def shadow_cost(actual, cold, costs, devices, *, anyone_home, outdoor_temp):
     """Publish the two complete scheduled alternatives and calibration equations.
 
     Use finalized schedule decisions so disabled devices, precedence, away/night,
@@ -15,11 +15,11 @@ def shadow_cost(actual, cold, costs, *, anyone_home, outdoor_temp):
     No history-file reads, recorder queries, or extra control/configuration writes.
     """
     def profile(table):
-        return {e: d.as_dict() for e, d in sorted(table.items()) if e in MEMBERS}
+        return {e: d.as_dict() for e, d in sorted(table.items()) if e in devices.members}
 
-    electric = {e: d for e, d in actual.items() if e in ROOMS.values()
+    electric = {e: d for e, d in actual.items() if e in devices.electric
                 and d.should_be_active and d.hvac_mode == 'heat'}
-    gas = costs.get(GAS, {})
+    gas = costs.get(devices.gas, {})
     scope = gas.get('price_scope')
     gas_low = _gas_low_bound(gas) if gas.get('status') == 'estimate' else None
     components = {}
@@ -55,8 +55,8 @@ def shadow_cost(actual, cold, costs, *, anyone_home, outdoor_temp):
     if gas_low is None or any(c['upper_eur_per_kwh_heat'] is None for c in components.values()):
         missing.append('fresh_comparable_all_in_tariffs_and_device_models')
     return {
-        'mode': 'shadow_only', 'dispatch_policy': 'existing_house18_policy',
-        'profile_metadata': {'gas_entity': GAS, 'electric_entities': list(ROOMS.values())},
+        'mode': 'shadow_only', 'dispatch_policy': 'existing_profile_policy',
+        'profile_metadata': {'gas_entity': devices.gas, 'electric_entities': sorted(devices.electric)},
         'reason': 'schedule_conditioned_load_calibration_missing',
         'anyone_home': anyone_home, 'outdoor_temp': outdoor_temp,
         'gas_schedule_profile': profile(cold), 'electric_schedule_profile': profile(actual),

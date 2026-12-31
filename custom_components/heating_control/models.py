@@ -162,6 +162,10 @@ class DiagnosticsSnapshot:
     outdoor_temp_state: str = "mild"
     thermal_costs: Mapping[str, object] = field(default_factory=dict)
     source_selection: Mapping[str, object] = field(default_factory=dict)
+    # Plain texts about inputs that are missing or too old; empty when all are fine.
+    input_issues: Tuple[str, ...] = ()
+    # No outdoor value for four hours or more.
+    outdoor_missing_long: bool = False
 
     def as_dict(self) -> Dict[str, object]:
         """Return a dictionary representation used by diagnostics sensors."""
@@ -183,6 +187,8 @@ class DiagnosticsSnapshot:
             "outdoor_temp_state": self.outdoor_temp_state,
             "thermal_costs": dict(self.thermal_costs),
             "source_selection": dict(self.source_selection),
+            "input_issues": list(self.input_issues),
+            "outdoor_missing_long": self.outdoor_missing_long,
         }
 
 

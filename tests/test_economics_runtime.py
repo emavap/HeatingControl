@@ -246,7 +246,7 @@ async def test_real_flow_no_gas_or_hp_keeps_existing_zones_and_new_zone_can_be_s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('with_total_model', [False, True])
-async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabled(with_total_model):
+async def test_source_toggle_official_options_flow_preserves_unknown_and_disabled(with_total_model):
     """No raw storage edits: actual HA flow manager saves and disables the toggle."""
     with tempfile.TemporaryDirectory(prefix='heating-ha-options-') as directory:
         hass = await make_hass(directory)
@@ -269,7 +269,7 @@ async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabl
             r = await mgr.async_configure(fid, {'add_schedule': False})
             entry = hass.config_entries.async_entries('heating_control')[0]
             original = {**entry.data, 'disabled_devices': [HP], 'unknown_future_option': {'keep': [1, 2]},
-                        'price_gate_coverage': {HP: GAS}, 'house18_min_dwell_seconds': 1800,
+                        'price_gate_coverage': {HP: GAS}, 'source_min_dwell_seconds': 1800,
                         'device_off_temperatures': {GAS: 10},
                         'schedules': [{'id': 'preserve', 'name': 'Preserve', 'enabled': False,
                                        'start_time': '00:00', 'end_time': '00:00', 'device_entities': [GAS],
@@ -283,7 +283,7 @@ async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabl
                 r = await opts.async_configure(fid, defaults(r))
                 assert r['step_id'] == 'economic_prices'
                 fields = defaults(r)
-                assert fields['house18_economic_control'] is (not enabled)
+                assert fields['source_control_enabled'] is (not enabled)
                 if enabled:
                     fields.update(source_selection_mode='economic', source_selection_price_gate=True)
                 if with_total_model:
@@ -293,7 +293,7 @@ async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabl
                         'heat_loss_w_per_k':{},
                         'cold_gas_guard_c':6, 'weather_max_age_seconds':3600,
                     })
-                r = await opts.async_configure(fid, {**fields, 'house18_economic_control': enabled})
+                r = await opts.async_configure(fid, {**fields, 'source_control_enabled': enabled})
                 r = await opts.async_configure(fid, defaults(r))
                 r = await opts.async_configure(fid, defaults(r))
                 r = await opts.async_configure(fid, defaults(r))
@@ -303,7 +303,7 @@ async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabl
                 r = await opts.async_configure(fid, {'action': 'done'})
                 assert r['type'] == 'create_entry'
                 saved = entry.options
-                assert saved['house18_economic_control'] is enabled
+                assert saved['source_control_enabled'] is enabled
                 if with_total_model:
                     assert saved['schedule_total_cost']['mode'] == ('active' if enabled else 'off')
                     assert saved['schedule_total_cost']['heat_loss_w_per_k'] == {}
@@ -311,7 +311,7 @@ async def test_house18_toggle_official_options_flow_preserves_unknown_and_disabl
                     assert saved['schedule_total_cost']['weather_max_age_seconds'] == 3600
                     assert 'schedule_total_cost_json' not in saved
                 for key in ('disabled_devices', 'unknown_future_option', 'price_gate_coverage',
-                            'house18_min_dwell_seconds', 'schedules', 'device_off_temperatures',
+                            'source_min_dwell_seconds', 'schedules', 'device_off_temperatures',
                             'device_trackers', 'climate_devices', 'device_economics'):
                     assert saved[key] == original[key], key
                 assert saved['source_selection_mode'] == 'legacy_temperature'

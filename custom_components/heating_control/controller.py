@@ -15,8 +15,12 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceNotFound
 
-from .const import SERVICE_CALL_TIMEOUT, TEMPERATURE_EPSILON
-from .house18 import MEMBERS as PROFILE_MEMBERS
+from .const import (
+    DEFAULT_FINAL_SETTLE,
+    DEFAULT_SETTLE_SECONDS,
+    SERVICE_CALL_TIMEOUT,
+    TEMPERATURE_EPSILON,
+)
 from .models import DeviceDecision
 
 _LOGGER = logging.getLogger(__name__)
@@ -65,7 +69,10 @@ class ClimateController:
         device_off_temperatures: Optional[Dict[str, float]] = None,
         status_changed_callback: Optional[Callable[[], Awaitable[None] | None]] = None,
         immediate_retry: bool = True,
+        fast_confirm: Iterable[str] = (),
     ) -> None:
+        # Members of the source profile: checked once and retried soon.
+        self.fast_confirm = frozenset(fast_confirm)
         # False: an unseen command is only sent again by the slower resend.
         self._immediate_retry = immediate_retry
         self._hass = hass
@@ -83,6 +90,36 @@ class ClimateController:
         self._observation_generations: dict[str, int] = {}
         self._status_changed_callback = status_changed_callback
         self._undelivered: dict[str, _Undelivered] = {}
+        self._postponed: set[str] = set()  # no time left for these in the last cycle
+
+    # -- time budget of one update cycle -------------------------------------
+
+    @staticmethod
+    def _longest(timeouts: int) -> int:
+        """Seconds a device takes when ``timeouts`` of its calls are never answered."""
+        return timeouts * SERVICE_CALL_TIMEOUT + DEFAULT_SETTLE_SECONDS + DEFAULT_FINAL_SETTLE
+
+    def time_for_one(self, deadline: Optional[float]) -> bool:
+        """True when even a silent device, sent alone, ends before the deadline."""
+        return deadline is None or time.time() + self._longest(3) <= deadline
+
+    def _time_for_next(self, deadline: Optional[float]) -> bool:
+        """Same for the next device of a series (see ``give_up`` in _apply_device)."""
+        if deadline is None:
+            return True
+        return time.time() + self._longest(1 if self._timed_out_devices else 2) <= deadline
+
+    @property
+    def has_postponed(self) -> bool:
+        return bool(self._postponed)
+
+    def was_silent(self, entity_id) -> bool:
+        return entity_id in self._force_refresh_devices
+
+    def take_postponed(self) -> set[str]:
+        """Devices that the previous cycle had no time for."""
+        result, self._postponed = self._postponed, set()
+        return result
 
     # -- undelivered commands ----------------------------------------------
 
@@ -118,6 +155,7 @@ class ClimateController:
     def forget_undelivered(self, entity_ids) -> None:
         for entity_id in entity_ids:
             self._undelivered.pop(entity_id, None)
+            self._postponed.discard(entity_id)
 
     def _judge(self, entity_id, wanted, old, shown) -> tuple[bool, bool]:
         """Return (delivered, by_hand) for a usable device.
@@ -150,7 +188,8 @@ class ClimateController:
 
     def awaiting_delivery(self, entity_id) -> bool:
         """True while a command was sent or missed and the device has not shown it."""
-        return entity_id in self._undelivered or entity_id in self._unconfirmed_devices
+        return (entity_id in self._undelivered or entity_id in self._unconfirmed_devices
+                or entity_id in self._postponed)
 
     def take_due_undelivered(self) -> set[str]:
         """Devices whose lost command must be sent again now.
@@ -232,11 +271,16 @@ class ClimateController:
         async with lock:
             self._history.clear()
 
-    async def async_apply(self, device_decisions, *, preserve_history=()):
-        """The sole serialized writer, including bounded reconciliation."""
+    async def async_apply(self, device_decisions, *, preserve_history=(), deadline=None):
+        """The sole serialized writer, including bounded reconciliation.
+
+        With a ``deadline`` (epoch seconds) no device is started that could pass it;
+        those devices wait in ``take_postponed`` for the next cycle.
+        """
         lock = self.__dict__.setdefault('_command_lock', asyncio.Lock())
         async with lock:
-            return await self._async_apply_locked(device_decisions, preserve_history=preserve_history)
+            return await self._async_apply_locked(
+                device_decisions, preserve_history=preserve_history, deadline=deadline)
 
     async def async_reconcile(self, decisions, *, all_members=()):
         """Refresh selected expectations through the same command owner/history."""
@@ -322,7 +366,7 @@ class ClimateController:
     async def _async_apply_locked(
         self,
         device_decisions: Iterable[DeviceDecision],
-        *, preserve_history=(),
+        *, preserve_history=(), deadline=None,
     ) -> list[str]:
         """Apply decisions to all devices.
 
@@ -352,6 +396,9 @@ class ClimateController:
         self._devices_waiting = len(decisions_list) > 1
         try:
             for decision in decisions_list:
+                if decision.hvac_mode is not None and not self._time_for_next(deadline):
+                    self._postponed.add(decision.entity_id)
+                    continue
                 await self._apply_device(decision)
         finally:
             self._devices_waiting = False
@@ -511,6 +558,7 @@ class ClimateController:
         entity_id = decision.entity_id
         if self._retired:
             return
+        self._postponed.discard(entity_id)
         # Revoke old retry BEFORE any command/settle await, even if cancelled.
         self._invalidate_observation(entity_id)
         hvac_mode = decision.hvac_mode
@@ -875,7 +923,7 @@ class ClimateController:
         before: Optional[tuple] = None,
     ) -> None:
         """Check asynchronously that a device reflected its requested state once."""
-        polls = 1 if entity_id in PROFILE_MEMBERS else SLOW_DEVICE_POLLS
+        polls = 1 if entity_id in self.fast_confirm else SLOW_DEVICE_POLLS
         for remaining in range(polls - 1, -1, -1):
             await asyncio.sleep(VERIFY_INTERVAL)
             lock = self.__dict__.setdefault('_command_lock', asyncio.Lock())

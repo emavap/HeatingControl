@@ -5,7 +5,8 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import pytest
-from custom_components.heating_control.house18 import GAS, ROOMS, validate_state
+from bench.profile import GAS, ROOMS, PROFILE
+from custom_components.heating_control.source_profile import validate_state
 from custom_components.heating_control.controller import ClimateController
 from tests.conftest import DummyHass, DummyState
 from tests.test_calculate_heating_state import make_coordinator, freeze_time
@@ -23,13 +24,13 @@ def configuration():
                     temperature=temp, fan_mode=None, only_when_home=True,
                     away_hvac_mode='heat', away_temperature=16, **kw)
     return {
-        'house18_economic_control': True, 'source_selection_mode': 'legacy_temperature',
+        'source_control_enabled': True, **PROFILE, 'source_selection_mode': 'legacy_temperature',
         'climate_devices': [GAS, L, B, W], 'automatic_heating_enabled': True,
         'device_trackers': ['device_tracker.home'],
         'outdoor_temp_sensor': 'sensor.weather', 'outdoor_temp_very_cold_threshold': 5,
         'outdoor_temp_threshold': 18, 'outdoor_temp_cool_threshold': 25,
         'device_off_temperatures': {GAS: 10},
-        'house18_min_dwell_seconds': 60, 'house18_confirm_savings_seconds': 30,
+        'source_min_dwell_seconds': 60, 'source_confirm_savings_seconds': 30,
         'device_economics': {GAS: {'heat_source': 'gas', 'efficiency': .9},
                              L: {'heat_source': 'heat_pump', 'cop': 3}},
         'gas_price_entity': 'sensor.gas_price', 'electricity_price_entity': 'sensor.elec',
@@ -62,8 +63,8 @@ def runtime(monkeypatch):
     c.config_entry.entry_id = 'house18_test'
     c._controller = ClimateController(hass, settle_seconds=0, final_settle=0,
                                       device_off_temperatures={GAS: 10})
-    c._house18_store = SimpleNamespace(async_save=AsyncMock())
-    c._house18_state = None
+    c._source_store = SimpleNamespace(async_save=AsyncMock())
+    c._source_state = None
     c._house_store = SimpleNamespace(async_save=AsyncMock())
     c._house_state = {}
     c._add_watchdog_diagnostics = lambda s: s
@@ -85,7 +86,7 @@ def target(rt, entity):
 
 
 def info(rt):
-    return rt[0]._economic_diagnostics['house18']
+    return rt[0]._economic_diagnostics['source']
 
 
 @pytest.mark.asyncio
@@ -235,7 +236,7 @@ async def test_near_tie_scope_and_price_uncertainty(runtime):
     c.hass.states.get('sensor.elec').state = '.30'  # /pessimistic COP2.25 > gas.14
     await cycle(runtime)
     assert info(runtime)['selected_source'] == 'gas'
-    c._house18_state = None
+    c._source_state = None
     c.hass.states.get('sensor.elec').attributes['scope'] = 'energy_only'
     await cycle(runtime, 1)
     assert info(runtime)['selected_source'] == 'gas'
@@ -298,7 +299,7 @@ async def test_failed_gas_ack_keeps_room_heat_and_no_unbounded_resend(runtime):
 async def test_dispatch_rechecks_manual_intent_after_planning(runtime):
     c, devices, now = runtime
     raw = c._calculate_heating_state()
-    snap, changed = await c._async_house18_selection(raw)
+    snap, changed = await c._async_source_selection(raw)
     # Intent arriving AFTER plan but BEFORE dispatch must still win atomically.
     c._house_state = {'confirmed_manual': {L: now['t'] + 100}}
     await c._async_apply_control(snap.device_decisions.values())
@@ -328,7 +329,7 @@ async def test_bad_inputs_from_electric_force_gas_without_dwell(runtime, which, 
     assert info(runtime)['selected_source'] == 'electric'
     assert target(runtime, GAS) == ('heat', 10)
     c.config_entry.data['price_policies']['sensor.gas_price'] = {'mode': 'interval_dynamic', 'max_age_seconds': 7200}
-    c._house18_state.update(pending='gas', pending_since=now['t'])
+    c._source_state.update(pending='gas', pending_since=now['t'])
     devices.calls.clear()
     if fault == 'stale':
         c.hass.states.get(which).last_updated = datetime.fromtimestamp(now['t'] - 8000, timezone.utc)
@@ -340,7 +341,7 @@ async def test_bad_inputs_from_electric_force_gas_without_dwell(runtime, which, 
     assert info(runtime)['selected_source'] == 'gas'
     assert info(runtime)['reason'].endswith('gas_safety')
     assert target(runtime, GAS) == ('heat', 19)
-    assert 'pending' not in c._house18_state and 'pending_since' not in c._house18_state
+    assert 'pending' not in c._source_state and 'pending_since' not in c._source_state
     await cycle(runtime, 1)
     assert target(runtime, L)[0] == 'off'
     assert not [x for x in devices.calls if x[1] == W]
@@ -371,4 +372,4 @@ async def test_unknown_input_cold_start_uses_available_gas(runtime, which):
     assert info(runtime)['selected_source'] == 'gas'
     assert info(runtime)['reason'].endswith('gas_safety')
     assert target(runtime, GAS) == ('heat', 19)
-    assert 'pending' not in c._house18_state
+    assert 'pending' not in c._source_state

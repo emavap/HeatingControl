@@ -9,7 +9,7 @@ import pytest
 
 from custom_components.heating_control import coordinator as coordinator_module
 from custom_components.heating_control.controller import ClimateController
-from custom_components.heating_control.house18 import GAS
+from bench.profile import GAS, MEMBERS
 from custom_components.heating_control.models import DeviceDecision
 from tests.conftest import DummyHass, DummyState
 from tests.test_calculate_heating_state import freeze_time, make_coordinator
@@ -369,7 +369,7 @@ async def _verify_run(monkeypatch, entity, before, wanted, on_sleep=None):
     hass.async_create_task = lambda coro: asyncio.get_running_loop().create_task(coro)
     async def call(domain, service, data, blocking=False): sent.append((clock[0], service))
     hass.services.async_call = call
-    ctl = ClimateController(hass, settle_seconds=0, final_settle=0)
+    ctl = ClimateController(hass, settle_seconds=0, final_settle=0, fast_confirm=MEMBERS)
     await ctl.async_apply([DeviceDecision(entity, True, (), *wanted, None)])
     await settle(ctl)
     return ctl, sent
@@ -458,7 +458,7 @@ async def test_manual_hold_stops_the_double_heating_timer(runtime):
     _gas_refuses_frost(devices)
     c.hass.states.get('sensor.elec').state = '.01'
     await minutes(runtime, 5)
-    while now['t'] - c._house18_double_since < 29 * 60:
+    while now['t'] - c._source_double_since < 29 * 60:
         await minutes(runtime, 1)
     assert info(runtime)['selected_source'] == 'electric'
     c._house_state = {'confirmed_manual': {L: now['t'] + 1200}}
@@ -559,7 +559,7 @@ async def test_manual_gas_change_during_the_fallback_stands(runtime):
 def test_gas_covers_only_at_its_comfort_target(runtime, shown, covers):
     c = runtime[0]
     c.hass.states.get(GAS).attributes['temperature'] = shown
-    assert c._house18_gas_covers(DeviceDecision(GAS, True, (), 'heat', 19, None)) is covers
+    assert c._source_gas_covers(DeviceDecision(GAS, True, (), 'heat', 19, None)) is covers
 
 
 @pytest.mark.asyncio

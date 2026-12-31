@@ -3,7 +3,7 @@ import pytest
 from tests.conftest import DummyState
 from tests.test_climate_controller import make_controller, capture_background_tasks, _decision
 
-ENTITY = "climate.thermostat_hc1"
+ENTITY = "climate.gas_boiler"
 
 
 @pytest.mark.asyncio

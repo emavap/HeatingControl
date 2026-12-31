@@ -150,7 +150,7 @@ def test_scope_range_hhv_and_proxy():
     r = device_costs(c, SimpleNamespace(get=lambda _: s), n)["climate.a"]
     assert r["heat_cost_price_interval"] == pytest.approx([0.2 / 3, 0.4 / 3])
     assert r["cop_verified"] is False
-    assert any("Qlima" in w for w in r["warnings"])
+    assert any("similar heat pump" in w for w in r["warnings"])
     c, s, n = cost(basis="LHV")
     assert (
         device_costs(c, SimpleNamespace(get=lambda _: s), n)["climate.a"]["reason"]
@@ -249,7 +249,7 @@ async def test_real_migration_23_preserves_active_storage(use_options):
     hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=update))
     assert await async_migrate_entry(hass, entry)
     active = entry.options or entry.data
-    assert entry.minor_version == 4
+    assert entry.minor_version == 5
     assert active == migrate_config(old)
     assert await async_migrate_entry(hass, entry)
     assert (entry.options or entry.data) == active

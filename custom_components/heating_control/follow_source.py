@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from math import isfinite
 from typing import Any
 
-from .house18 import MEMBERS
+from .source_profile import ENABLED_KEY as SOURCE_ENABLED, MIN_DWELL_KEY, profile
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -46,9 +46,10 @@ def valid_floor(value) -> bool:
             and float(value / FLOOR_STEP).is_integer())
 
 
-def eligible(entities) -> list[str]:
+def eligible(entities, config) -> list[str]:
     """Managed devices that may follow: never a member of the source profile."""
-    return [e for e in (entities or []) if isinstance(e, str) and e not in MEMBERS]
+    members = profile(config).members
+    return [e for e in (entities or []) if isinstance(e, str) and e not in members]
 
 
 @dataclass(frozen=True)
@@ -68,13 +69,13 @@ def settings(config) -> Settings:
     config = config if isinstance(config, Mapping) else {}
     raw = config.get(DEVICES_KEY)
     raw = raw if isinstance(raw, (list, tuple)) else ()
-    managed = set(eligible(config.get('climate_devices')))
+    managed = set(eligible(config.get('climate_devices'), config))
     floor = config.get(FLOOR_KEY, FLOOR_DEFAULT)
     return Settings(
         enabled=config.get(ENABLED_KEY) is True,
         devices=tuple(dict.fromkeys(e for e in raw if isinstance(e, str) and e in managed)),
         floor=float(floor) if valid_floor(floor) else FLOOR_DEFAULT,
-        economic=config.get('house18_economic_control') is True,
+        economic=config.get(SOURCE_ENABLED) is True,
     )
 
 
@@ -142,7 +143,7 @@ class FollowerLane:
         """Return (applied decisions, diagnostics) and queue due commands."""
         now = time.time()
         self.members = frozenset(e for e in options.devices if e in decisions)
-        dwell = config.get('house18_min_dwell_seconds', DWELL_DEFAULT)
+        dwell = config.get(MIN_DWELL_KEY, DWELL_DEFAULT)
         if not (_number(dwell) and 60 <= dwell <= 86400):
             dwell = DWELL_DEFAULT
         reduced, changed, waiting = self._advance(source, dwell, now)

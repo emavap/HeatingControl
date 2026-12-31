@@ -1,15 +1,9 @@
 """Dynamic Lovelace dashboard strategy for Heating Control.
 
-This dashboard strategy generates a modern Lovelace dashboard inspired by
-electricity_planner's design. Uses panel view with vertical-stack for a clean,
-responsive layout that works well on all screen sizes.
-
-Key features:
-- Modern header with markdown and visual gauges
-- Grid of status buttons for at-a-glance system state
-- Compact schedule cards with markdown formatting
-- Thermostat cards in responsive grid
-- Quick action buttons for common operations
+Four pages: Now, Schedules, Prices and Settings. Home Assistant stores the
+generated layout once at every start, so everything that changes while running
+comes from a live entity or template; nothing of the current state is written
+into the layout as text.
 """
 
 from __future__ import annotations
@@ -32,31 +26,23 @@ from .follow_source import settings as follow_settings
 from .const import (
     CONF_CLIMATE_DEVICES,
     CONF_DEVICE_TRACKERS,
-    CONF_DISABLED_DEVICES,
-    CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
     CONF_OUTDOOR_TEMP_SENSOR,
-    CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
-    CONF_OUTDOOR_TEMP_THRESHOLD,
-    DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD,
-    DEFAULT_OUTDOOR_TEMP_THRESHOLD,
-    DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
     DEVICE_SWITCH_ENTITY_TEMPLATE,
     DOMAIN,
+    DEVICE_BINARY_ENTITY_TEMPLATE,
+    SCHEDULE_BINARY_ENTITY_TEMPLATE,
     ENTITY_DECISION_DIAGNOSTICS,
     ENTITY_HEATING_OUTLOOK,
     ENTITY_OUTDOOR_TEMP_BAND,
     ENTITY_PRESENCE,
     MASTER_SWITCH_ENTITY_ID,
     SCHEDULE_SWITCH_ENTITY_TEMPLATE,
-    STATUS_IDLE,
-    STATUS_OFF,
-    STATUS_ON,
-    STATUS_WAIT,
 )
 
 if TYPE_CHECKING:
     from homeassistant.components.lovelace.strategy import Strategy as StrategyType
-    from .models import HeatingStateSnapshot
+
+SOURCE_WORDS = {"legacy": "each heater on its own schedule"}
 
 if LovelaceStrategy is not None:
     Strategy: type[StrategyType] = LovelaceStrategy
@@ -101,94 +87,42 @@ class HeatingControlDashboardStrategy(Strategy):
     async def async_generate(self) -> Dict[str, Any]:
         """Return the Lovelace dashboard configuration.
 
-        Modern panel-based dashboard with vertical-stack layout:
-        - Header with title and presence status
-        - Quick status buttons in a grid
-        - Climate controls (thermostat cards)
-        - Device status cards
-        - Schedule cards with rich formatting
+        Four pages: Now, Schedules, Prices and Settings. The stored dashboard is
+        only written when the integration is set up, so everything that changes
+        while running is a live card or template; only configuration (names,
+        times, temperatures) is written into the layout.
         """
         try:
             coordinator = self._resolve_coordinator()
             if coordinator is None:
                 return self._build_message(
-                    "Heating Control",
+                    "Smart Heating",
                     "Heating Control integration is not loaded. "
                     "Add the integration and ensure it is configured before using this dashboard.",
                 )
 
             entry_id = coordinator.config_entry.entry_id
-            climate_entities: Sequence[str] = self._get_config_list(
-                coordinator, CONF_CLIMATE_DEVICES
-            )
+            climates: Sequence[str] = self._get_config_list(coordinator, CONF_CLIMATE_DEVICES)
+            trackers: Sequence[str] = self._get_config_list(coordinator, CONF_DEVICE_TRACKERS)
             snapshot = coordinator.data
-
-            tracker_entities: Sequence[str] = self._get_config_list(
-                coordinator, CONF_DEVICE_TRACKERS
-            )
-
-            # Build all card components
-            cards: List[Dict[str, Any]] = []
-
-            # Header section
-            cards.append(self._build_header_card())
-
-            # Quick status grid with buttons
-            cards.append(
-                self._build_status_grid(
-                    entry_id, snapshot, tracker_entities, coordinator
-                )
-            )
-
-            # Informational gas-vs-electric outlook (live card; reads the sensor, no actuation).
-            # The entry_id is passed through the strategy config so the card's Save action
-            # can target the correct integration entry without guessing.
-            cards.append({"type": "custom:heating-control-total-cost-card",
-                          "entity": ENTITY_DECISION_DIAGNOSTICS,
-                          "entry_id": entry_id})
-
-            follower_card = self._build_follower_card(coordinator)
-            if follower_card:
-                cards.append(follower_card)
-
-            # Climate controls section
-            climate_cards = self._build_climate_grid(climate_entities)
-            if climate_cards:
-                cards.append(climate_cards)
-
-            # Device status section (with enable/disable switches)
-            disabled_devices: Sequence[str] = self._get_config_list(
-                coordinator, CONF_DISABLED_DEVICES
-            )
-            device_status_card = self._build_device_status_section(
-                entry_id, snapshot, climate_entities, disabled_devices
-            )
-            if device_status_card:
-                cards.append(device_status_card)
-
-            # Schedules section
-            schedule_section = self._build_schedule_section(entry_id, snapshot)
-            if schedule_section:
-                cards.append(schedule_section)
+            schedules = list((getattr(snapshot, "schedule_decisions", None) or {}).values())
+            follow = follow_settings(coordinator.config)
+            followers = list(follow.devices) if follow.enabled else []
+            has_outdoor = bool(coordinator.config.get(CONF_OUTDOOR_TEMP_SENSOR))
 
             return {
                 "title": "Smart Heating",
                 "views": [
-                    {
-                        "title": "Smart Heating",
-                        "path": "smart-heating",
-                        "icon": "mdi:thermostat",
-                        "panel": True,
-                        "cards": [
-                            {
-                                "type": "vertical-stack",
-                                "cards": cards,
-                            }
-                        ],
-                    },
-                    {"title": "Cost details", "path": "cost-details", "subview": True,
-                     "cards": [self._build_outlook_section(),
-                               {"type":"entities", "entities":[ENTITY_DECISION_DIAGNOSTICS]}]},
+                    self._view("Now", "smart-heating", "mdi:thermostat", [
+                        self._build_now(entry_id, climates, schedules, has_outdoor),
+                        self._build_rooms(entry_id, climates, schedules, followers),
+                    ]),
+                    self._view("Schedules", "schedules", "mdi:calendar-clock",
+                               self._build_schedules(entry_id, schedules)),
+                    self._view("Prices", "cost-details", "mdi:chart-line",
+                               self._build_prices(entry_id, followers)),
+                    self._view("Settings", "controls", "mdi:tune-variant",
+                               self._build_settings(entry_id, climates, trackers, has_outdoor)),
                 ],
             }
         except Exception as err:
@@ -198,489 +132,288 @@ class HeatingControlDashboardStrategy(Strategy):
                 f"An error occurred while generating the dashboard: {err}",
             )
 
-    def _build_header_card(self) -> Dict[str, Any]:
-        """Build the dashboard header with title."""
-        return {
-            "type": "markdown",
-            "content": "## Smart Heating Dashboard",
-        }
+    @staticmethod
+    def _view(title, path, icon, sections) -> Dict[str, Any]:
+        return {"title": title, "path": path, "icon": icon, "type": "sections",
+                "max_columns": 2, "sections": [s for s in sections if s]}
 
     @staticmethod
-    def _build_outlook_section() -> Dict[str, Any]:
-        """Live outlook: custom card plus a native markdown fallback with the same facts."""
-        entity = ENTITY_HEATING_OUTLOOK
-        return {
-            "type": "vertical-stack",
-            "cards": [
-                {"type": "custom:heating-control-outlook-card", "entity": entity},
-                {
-                    "type": "markdown",
-                    "content": (
-                        "**Outlook status:** {{ states('" + entity + "') }}"
-                        "{% set a = state_attr('" + entity + "', 'reason') %}"
-                        "{% if a %} — {{ a | replace('_', ' ') }}{% endif %}  \n"
-                        "Horizon: {{ state_attr('"
-                        + entity
-                        + "', 'horizon_start_local') }} → "
-                        "{{ state_attr('" + entity + "', 'horizon_end_local') }} "
-                        "({{ state_attr('"
-                        + entity
-                        + "', 'covered_hours') }} h published). "
-                        "Informational only; not a schedule."
-                    ),
-                },
-            ],
-        }
+    def _section(*cards) -> Dict[str, Any]:
+        return {"type": "grid", "cards": [c for c in cards if c]}
 
-    def _build_follower_card(self, coordinator) -> Optional[Dict[str, Any]]:
-        """Live status of devices that follow the source decision (only if enabled)."""
-        options = follow_settings(coordinator.config)
-        if not options.enabled or not options.devices:
+    @staticmethod
+    def _heading(text, icon, path=None) -> Dict[str, Any]:
+        card = {"type": "heading", "heading": text, "icon": icon}
+        if path:
+            card["tap_action"] = {"action": "navigate", "navigation_path": path}
+        return card
+
+    @staticmethod
+    def _markdown(content) -> Dict[str, Any]:
+        return {"type": "markdown", "content": content}
+
+    @staticmethod
+    def _safe(text: str) -> str:
+        """A configured name that cannot break a template or a table."""
+        for char in "{}|<>\"'\\\n":
+            text = text.replace(char, " " if char in "|\n" else "")
+        return text.strip()
+
+    @staticmethod
+    def _tile(entity, name=None, icon=None, confirm=None, columns="full", **extra) -> Dict[str, Any]:
+        card: Dict[str, Any] = {"type": "tile", "entity": entity,
+                                "grid_options": {"columns": columns}}
+        if name:
+            card["name"] = name
+        if icon:
+            card["icon"] = icon
+        if confirm:
+            card["icon_tap_action"] = {"action": "toggle", "confirmation": {"text": confirm}}
+        card.update(extra)
+        return card
+
+    def _climate_icon(self, entity_id: str, followers: Sequence[str] = ()) -> str:
+        state = self.hass.states.get(entity_id) if getattr(self.hass, "states", None) else None
+        modes = list((state.attributes.get("hvac_modes") if state else None) or [])
+        if not modes:
+            try:
+                from homeassistant.helpers import entity_registry as er
+                entry = er.async_get(self.hass).async_get(entity_id)
+                modes = list((entry.capabilities or {}).get("hvac_modes") or [])
+            except Exception:  # registry not available
+                modes = []
+        if entity_id in followers:
+            return "mdi:water-boiler"
+        if "cool" in modes:
+            return "mdi:air-conditioner"
+        if "auto" in modes:
+            return "mdi:water-boiler"
+        return "mdi:radiator"
+
+    def _build_now(self, entry_id, climates, schedules, has_outdoor) -> Dict[str, Any]:
+        names = ", ".join(f"'{e}': '{self._safe(self._friendly_name(e))}'" for e in climates)
+        lines = [
+            "{% set d = '" + ENTITY_DECISION_DIAGNOSTICS + "' %}",
+            "{% set names = {" + names + "} %}",
+            "{% if states(d) in ['unknown', 'unavailable'] %}",
+            '<ha-alert alert-type="error">Smart Heating is not reporting. What you see may be old.</ha-alert>',
+            "{% else %}",
+            "{% if is_state('" + MASTER_SWITCH_ENTITY_ID + "', 'off') %}",
+            '<ha-alert alert-type="warning">Automatic heating is OFF. No schedule is applied.</ha-alert>',
+            "{% endif %}",
+            "{% set bad = ((state_attr(d, 'control_issues') or []) | list) %}",
+            "{% set late = ((state_attr(d, 'timed_out_devices') or []) | list) %}",
+            "{% if bad or late %}",
+            '<ha-alert alert-type="warning" title="A heater did not confirm">',
+            "{% for x in bad %}{% set e = x.split(':')[0] %}{{ names.get(e, e) }}{{ x[e|length:] }}. {% endfor %}",
+            "{% if not bad %}{% for e in late %}{{ names.get(e, e) }} {% endfor %}{% endif %}",
+            "</ha-alert>",
+            "{% endif %}",
+            "{% set old = state_attr(d, 'input_issues') or [] %}",
+            "{% if old %}",
+            '<ha-alert alert-type="warning" title="Missing information">'
+            "{{ old | join('. ') }}.</ha-alert>",
+            "{% endif %}",
+            "{% if state_attr(d, 'outdoor_missing_long') %}",
+            '<ha-alert alert-type="error" title="No outdoor temperature for more than 4 hours">'
+            "The heating still follows old weather. Check the outdoor sensor.</ha-alert>",
+            "{% endif %}",
+            "{% set n = state_attr(d, 'active_devices') %}",
+            "{% if n is none %}## Plan unknown",
+            "{% elif n == 0 %}## No heating planned now",
+            "{% elif n == 1 %}## Planned now: 1 heater",
+            "{% else %}## Planned now: {{ n }} heaters",
+            "{% endif %}",
+            "{% set s = state_attr(d, 'source_selection') or {} %}",
+            "{% set c = s.values() | select('mapping') | selectattr('selected_source', 'defined') | list %}",
+            "{% if c %}",
+            "{% set sources = " + repr(SOURCE_WORDS) + " %}",
+            "{% set src = c[0].get('selected_source') or 'unknown' %}",
+            "**Source: {{ sources.get(src, src | replace('_', ' ')) }}** — "
+            "{{ c[0].get('reason_text') or 'no reason given' }}",
+            "{% endif %}",
+            "",
+        ]
+        tail = ("{% if is_state('" + ENTITY_PRESENCE + "', 'on') %}Somebody is home"
+                "{% elif is_state('" + ENTITY_PRESENCE + "', 'off') %}Nobody is home"
+                "{% else %}Presence unknown{% endif %}")
+        if has_outdoor:
+            tail = ("{% set t = state_attr('" + ENTITY_OUTDOOR_TEMP_BAND + "', 'outdoor_temp') %}"
+                    "Outside {{ (t | float | round(1) | string) ~ ' °C' if t is number else 'temperature unknown' }} · " + tail)
+        lines += [tail, "{% endif %}"]
+        return self._section(
+            self._markdown("\n".join(lines)),
+            self._tile(MASTER_SWITCH_ENTITY_ID, "Automatic heating", "mdi:thermostat-auto",
+                       confirm="Switch automatic heating on or off for all heaters?"),
+        )
+
+    def _build_rooms(self, entry_id, climates, schedules, followers) -> Optional[Dict[str, Any]]:
+        if not climates:
             return None
-        lines = ["### Following the source decision"]
-        for entity in options.devices:
-            name = self._friendly_name(entity).replace("{", "").replace("}", "")
+        names = {d.schedule_id: self._safe(d.name) for d in schedules}
+        heaters, tiles = [], []
+        for entity in climates:
+            name = self._friendly_name(entity)
+            tiles.append(self._tile(entity, name, self._climate_icon(entity, followers),
+                                    state_content=["state", "current_temperature"]))
+            heaters.append({
+                "e": entity, "name": self._safe(name), "auto": self._device_switch_entity(entry_id, entity),
+                "plan": DEVICE_BINARY_ENTITY_TEMPLATE.format(
+                    entry=slugify(entry_id), device=slugify(entity.replace("climate.", "")))})
+        # Only heaters with a plan, set by hand or in trouble; the tiles show the others.
+        plan = "\n".join([
+            "{% set sched = " + repr(names) + " %}",
+            "{% set ns = namespace(rows=[]) %}",
+            "{% for h in " + repr(heaters) + " %}",
+            "{% set t = state_attr(h.plan, 'target_temp') %}",
+            "{% set a = state_attr(h.plan, 'active_schedules') %}",
+            "{% set m = state_attr(h.plan, 'hvac_mode') %}",
+            "{% set set_to = state_attr(h.e, 'temperature') %}",
+            "{% if states(h.e) in ['unknown', 'unavailable'] %}{% set x = '**offline**' %}",
+            "{% elif is_state(h.auto, 'off') %}{% set x = 'by hand only' %}",
+            "{% elif a is none %}{% set x = 'plan unknown' %}",
+            "{% elif not a or m in [none, 'off'] %}{% set x = '' %}",
+            "{% else %}{% set x = ('%g °C' | format(t) if t is number else m) ~ ' · ' ~ sched.get(a[0], 'schedule') %}",
+            "{% if t is number and set_to is number and (set_to - t) | abs > 0.3 %}"
+            "{% set x = x ~ '<br>now set to ' ~ '%g °C' | format(set_to) %}{% endif %}",
+            "{% endif %}",
+            "{% if x %}{% set ns.rows = ns.rows + ['| ' ~ h.name ~ ' | ' ~ x ~ ' |'] %}{% endif %}",
+            "{% endfor %}",
+            "{% if ns.rows %}",
+            "| Heater | Plan now |",
+            "|:--|:--|",
+            "{{ ns.rows | join('\\n') }}",
+            "{% else %}Nothing is planned for any heater now.{% endif %}",
+        ])
+        return self._section(
+            self._heading("Rooms", "mdi:home-thermometer"),
+            *tiles,
+            self._markdown(plan),
+        )
+
+    def _build_schedules(self, entry_id, schedules) -> List[Dict[str, Any]]:
+        if not schedules:
+            return [self._section(self._markdown("No schedules configured."))]
+        groups: Dict[tuple, list] = {}
+        for decision in schedules:
+            groups.setdefault(tuple(decision.devices), []).append(decision)
+        sections = []
+        for devices, items in groups.items():
+            title = " + ".join(self._friendly_name(d) for d in devices) or "Other"
+            rows = ["| Schedule | Time | Home / away | Now |", "|:--|:--|:--|:--|"]
+            tiles = []
+            for d in items:
+                switch = self._schedule_switch_entity(entry_id, d.schedule_id)
+                active = SCHEDULE_BINARY_ENTITY_TEMPLATE.format(
+                    entry=slugify(entry_id), schedule=slugify(d.schedule_id))
+                condition = getattr(d, "temp_condition", "always")
+                weather = "" if condition == "always" else (
+                    "<br><small>" + self._format_schedule_band(condition)[1].lower() + " weather</small>")
+                time_str = "all day" if d.start_time == d.end_time else f"{d.start_time}–{d.end_time}"
+                rows.append(
+                    "| " + self._safe(d.name) + weather + " | " + time_str + " | "
+                    + self._setting(d.hvac_mode_home, d.target_temp_home) + " / "
+                    + self._setting(d.hvac_mode_away, d.target_temp_away) + " | "
+                    "{% if is_state('" + switch + "', 'off') %}switched off"
+                    "{% elif states('" + active + "') in ['unknown', 'unavailable'] %}unknown"
+                    "{% elif is_state('" + active + "', 'on') %}**on now**"
+                    "{% elif state_attr('" + active + "', 'in_time_window')"
+                    " and not state_attr('" + active + "', 'presence_ok') %}waits for someone home"
+                    "{% else %}–{% endif %} |")
+                tiles.append(self._tile(
+                    switch, d.name, "mdi:calendar-clock",
+                    confirm=f"Switch the schedule {self._safe(d.name)} on or off?"))
+            sections.append(self._section(
+                self._heading(title, "mdi:calendar-clock"),
+                self._markdown("\n".join(rows)),
+                *tiles,
+            ))
+        return sections
+
+    @staticmethod
+    def _setting(mode, temp) -> str:
+        if not mode:
+            return "–"
+        if mode == "off":
+            return "off"
+        if temp is None:
+            return mode
+        return f"{temp:g}°" if mode == "heat" else f"{mode} {temp:g}°"
+
+    def _build_prices(self, entry_id, followers) -> List[Dict[str, Any]]:
+        follower = self._build_follower_card(followers)
+        outlook = ENTITY_HEATING_OUTLOOK
+        status = (
+            "{% set o = '" + outlook + "' %}"
+            "{% set end = state_attr(o, 'horizon_end_local') %}"
+            "{% if states(o) != 'ok' %}No price forecast: {{ (state_attr(o, 'reason') or states(o)) | replace('_', ' ') }}."
+            "{% elif end %}Prices known until {{ as_datetime(end).strftime('%a %H:%M') }}. "
+            "This page only informs; it switches nothing.{% endif %}"
+        )
+        return [
+            self._section(
+                self._heading("Cost of heat", "mdi:chart-line"),
+                {"type": "custom:heating-control-outlook-card", "entity": outlook},
+                self._markdown(status),
+            ),
+            self._section(
+                self._heading("When electric may replace gas", "mdi:scale-balance"),
+                {"type": "custom:heating-control-total-cost-card",
+                 "entity": ENTITY_DECISION_DIAGNOSTICS, "entry_id": entry_id},
+                follower,
+            ),
+        ]
+
+    def _build_follower_card(self, followers) -> Optional[Dict[str, Any]]:
+        """Live status of devices that follow the source decision (only if enabled)."""
+        if not followers:
+            return None
+        lines = ["### Follows the same source choice"]
+        for entity in followers:
+            name = self._safe(self._friendly_name(entity))
             lines.append(
                 "{% set f = ((state_attr('" + ENTITY_DECISION_DIAGNOSTICS
                 + "', 'source_selection') or {}).get('followers') or {}).get('" + entity + "') or {} %}"
+                "{% set a = f.get('applied_target') %}{% set p = f.get('scheduled_target') %}"
                 "**" + name + "**: "
-                "{{ 'following' if f.get('following') else 'not following' }}, "
-                "source {{ f.get('current_source') or '—' }}  \n"
-                "Scheduled {{ f.get('scheduled_target') if f.get('scheduled_target') is not none else '—' }}°, "
-                "applied {{ f.get('applied_target') if f.get('applied_target') is not none else '—' }}°, "
-                "thermostat now {{ f.get('observed_target') if f.get('observed_target') is not none else '—' }}°  \n"
-                "Reason: {{ (f.get('reason') or 'no data') | replace('_', ' ') }}"
-            )
-        return {"type": "markdown", "content": "\n\n".join(lines)}
+                "{% if not f %}no data{% elif f.get('following') %}set to {{ '%g °C' | format(a) if a is number else 'unknown' }}"
+                " (schedule says {{ '%g °C' | format(p) if p is number else 'unknown' }})"
+                "{% else %}on its own schedule{% endif %}")
+        return self._markdown("\n\n".join(lines))
 
-    def _build_status_grid(
-        self,
-        entry_id: str,
-        snapshot: Optional["HeatingStateSnapshot"],
-        tracker_entities: Sequence[str],
-        coordinator=None,
-    ) -> Dict[str, Any]:
-        """Build a grid of status buttons for at-a-glance system state."""
-        diagnostics = getattr(snapshot, "diagnostics", None) if snapshot else None
-
-        active_schedules = 0
-        total_schedules = 0
-        active_devices = 0
-        if diagnostics:
-            active_schedules = getattr(diagnostics, "active_schedules", 0)
-            total_schedules = getattr(diagnostics, "schedule_count", 0)
-            active_devices = getattr(diagnostics, "active_devices", 0)
-
-        # Get outdoor temperature sensor and threshold from config
-        outdoor_temp_sensor = None
-        outdoor_very_cold_threshold = DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD
-        outdoor_temp_threshold = DEFAULT_OUTDOOR_TEMP_THRESHOLD
-        outdoor_cool_threshold = DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD
-        if coordinator:
-            config = coordinator.config
-            outdoor_temp_sensor = config.get(CONF_OUTDOOR_TEMP_SENSOR)
-            outdoor_very_cold_threshold = config.get(
-                CONF_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
-                DEFAULT_OUTDOOR_TEMP_VERY_COLD_THRESHOLD,
-            )
-            outdoor_temp_threshold = config.get(
-                CONF_OUTDOOR_TEMP_THRESHOLD, DEFAULT_OUTDOOR_TEMP_THRESHOLD
-            )
-            outdoor_cool_threshold = config.get(
-                CONF_OUTDOOR_TEMP_COOL_THRESHOLD,
-                DEFAULT_OUTDOOR_TEMP_COOL_THRESHOLD,
-            )
-
-        # Get outdoor temperature state from diagnostics
-        outdoor_temp = (
-            getattr(diagnostics, "outdoor_temp", None) if diagnostics else None
-        )
-        outdoor_temp_state = (
-            getattr(diagnostics, "outdoor_temp_state", "mild")
-            if diagnostics
-            else "mild"
-        )
-
-        # Check if master climate automation is enabled
-        auto_heating_enabled = (
-            getattr(diagnostics, "auto_heating_enabled", True) if diagnostics else True
-        )
-
-        buttons: List[Dict[str, Any]] = [
-            # Master on/off switch
-            {
-                "type": "button",
-                "entity": MASTER_SWITCH_ENTITY_ID,
-                "name": "Automatic Climate Control",
-                "icon": "mdi:power" if auto_heating_enabled else "mdi:power-off",
-                "icon_height": "50px",
-                "show_name": True,
-                "show_state": True,
-                "tap_action": {"action": "toggle"},
-            },
-            # Presence button — entity state shows "Home" or "Away" via PRESENCE device class
-            {
-                "type": "button",
-                "entity": ENTITY_PRESENCE,
-                "name": "Presence",
-                "icon": "mdi:home-account",
-                "icon_height": "50px",
-                "show_name": True,
-                "show_state": True,
-                "tap_action": {"action": "more-info"},
-            },
-            # Active schedules indicator
-            {
-                "type": "button",
-                "name": f"{active_schedules}/{total_schedules}",
-                "icon": (
-                    "mdi:calendar-check"
-                    if active_schedules > 0
-                    else "mdi:calendar-blank"
-                ),
-                "icon_height": "50px",
-                "show_name": True,
-                "show_icon": True,
-                "tap_action": {"action": "none"},
-            },
-            # Active devices indicator
-            {
-                "type": "button",
-                "name": f"{active_devices} Active",
-                "icon": "mdi:thermostat" if active_devices > 0 else "mdi:radiator-off",
-                "icon_height": "50px",
-                "show_name": True,
-                "show_icon": True,
-                "tap_action": {"action": "none"},
-            },
-            # Refresh button
-            {
-                "type": "button",
-                "entity": ENTITY_DECISION_DIAGNOSTICS,
-                "name": "Refresh",
-                "icon": "mdi:refresh",
-                "icon_height": "50px",
-                "show_name": True,
-                "show_state": False,
-                "tap_action": {
-                    "action": "call-service",
-                    "service": "homeassistant.update_entity",
-                    "data": {"entity_id": ENTITY_DECISION_DIAGNOSTICS},
-                },
-            },
+    def _build_settings(self, entry_id, climates, trackers, has_outdoor) -> List[Dict[str, Any]]:
+        follow_tiles, hand_tiles = [], []
+        for entity in climates:
+            name = self._friendly_name(entity)
+            follow_tiles.append(self._tile(
+                self._device_switch_entity(entry_id, entity), name, self._climate_icon(entity),
+                confirm=f"Change whether {self._safe(name)} follows the schedules?"))
+            hand_tiles.append(self._tile(
+                entity, name, self._climate_icon(entity),
+                state_content=["state", "current_temperature"],
+                features=[{"type": "target-temperature"}, {"type": "climate-hvac-modes", "style": "dropdown"}]))
+        who = [self._tile(ENTITY_PRESENCE, "Somebody home", "mdi:home-account")]
+        who += [self._tile(t, self._friendly_name(t)) for t in trackers]
+        details = []
+        if has_outdoor:
+            details.append(self._tile(ENTITY_OUTDOOR_TEMP_BAND, "Outside", "mdi:thermometer",
+                                      state_content=["state"]))
+        details.append(self._tile(ENTITY_DECISION_DIAGNOSTICS, "Schedules in use", "mdi:chart-box-outline"))
+        details.append({
+            "type": "button", "name": "Check again now", "icon": "mdi:refresh", "icon_height": "32px",
+            "tap_action": {"action": "perform-action", "perform_action": "homeassistant.update_entity",
+                           "data": {"entity_id": ENTITY_DECISION_DIAGNOSTICS}},
+        })
+        return [
+            self._section(self._heading("Follows the schedules", "mdi:calendar-check"), *follow_tiles)
+            if follow_tiles else None,
+            self._section(
+                self._heading("Set by hand", "mdi:gesture-tap"),
+                self._markdown("A change by hand lasts until the next change of schedule, presence or weather band, or a restart."),
+                *hand_tiles) if hand_tiles else None,
+            self._section(self._heading("Who is home", "mdi:home-account"), *who),
+            self._section(self._heading("Details", "mdi:information-outline"), *details),
         ]
-
-        # Add outdoor temperature button if sensor is configured.
-        # Uses ENTITY_OUTDOOR_TEMP_BAND (a CoordinatorEntity) so the band label
-        # and icon update live via WebSocket instead of being frozen in the static
-        # layout string that is generated once per page load.
-        if outdoor_temp_sensor:
-            buttons.insert(
-                1,
-                {
-                    "type": "button",
-                    "entity": ENTITY_OUTDOOR_TEMP_BAND,
-                    "name": f"Outdoor ({outdoor_very_cold_threshold:g}°/{outdoor_temp_threshold:g}°/{outdoor_cool_threshold:g}°)",
-                    "icon_height": "50px",
-                    "show_name": True,
-                    "show_state": True,
-                    "tap_action": {"action": "more-info"},
-                },
-            )
-
-        grid: Dict[str, Any] = {
-            "type": "custom:heating-control-responsive-grid",
-            "square": False,
-            "columns": 6 if outdoor_temp_sensor else 5,
-            "cards": buttons,
-        }
-
-        # Add presence trackers if configured
-        if tracker_entities:
-            tracker_items = [
-                {"entity": t, "name": self._friendly_name(t)} for t in tracker_entities
-            ]
-            return {
-                "type": "vertical-stack",
-                "cards": [
-                    grid,
-                    {
-                        "type": "entities",
-                        "title": "Presence Trackers",
-                        "entities": tracker_items,
-                        "state_color": True,
-                    },
-                ],
-            }
-
-        return grid
-
-    def _build_climate_grid(
-        self, climate_entities: Sequence[str]
-    ) -> Optional[Dict[str, Any]]:
-        """Build thermostat cards grid for climate devices."""
-        if not climate_entities:
-            return None
-
-        thermostat_cards = [
-            {
-                "type": "thermostat",
-                "entity": entity,
-                "name": self._friendly_name(entity),
-            }
-            for entity in climate_entities
-        ]
-
-        column_count = min(max(len(thermostat_cards), 1), 3)
-
-        return {
-            "type": "vertical-stack",
-            "cards": [
-                {"type": "markdown", "content": "### Climate Controls"},
-                {
-                    "type": "custom:heating-control-responsive-grid",
-                    "columns": column_count,
-                    "square": False,
-                    "cards": thermostat_cards,
-                },
-            ],
-        }
-
-    def _build_device_status_section(
-        self,
-        entry_id: str,
-        snapshot: Optional["HeatingStateSnapshot"],
-        climate_entities: Sequence[str],
-        disabled_devices: Sequence[str],
-    ) -> Optional[Dict[str, Any]]:
-        """Build device status cards with enable/disable switches.
-
-        Each device gets an entities card showing:
-        - Enable/disable switch for automatic control
-        - Current status (active schedule, HVAC mode, temperature)
-        """
-        if not climate_entities:
-            return None
-
-        device_cards: List[Dict[str, Any]] = []
-        disabled_set = set(disabled_devices)
-
-        for device_entity in climate_entities:
-            device_decision = None
-            if snapshot and snapshot.device_decisions:
-                device_decision = snapshot.device_decisions.get(device_entity)
-
-            device_name = self._friendly_name(device_entity)
-            switch_entity = self._device_switch_entity(entry_id, device_entity)
-            is_disabled = device_entity in disabled_set
-
-            # Build status text based on device state
-            if is_disabled:
-                status_text = "Disabled - manual control"
-                status_icon = STATUS_OFF
-            elif device_decision and device_decision.active_schedules:
-                schedule_name = self._schedule_display_name(
-                    snapshot, device_decision.active_schedules[0]
-                )
-                hvac_mode = device_decision.hvac_mode or "off"
-                target_temp = device_decision.target_temp
-                temp_str = f" @ {target_temp:g}°" if target_temp is not None else ""
-                status_text = f"{schedule_name} | {hvac_mode.title()}{temp_str}"
-                status_icon = (
-                    STATUS_ON if device_decision.should_be_active else STATUS_IDLE
-                )
-            else:
-                status_text = "Idle - no active schedule"
-                status_icon = STATUS_IDLE
-
-            # Build card entities
-            card_entities: List[Dict[str, Any]] = [
-                {"entity": switch_entity, "name": "Auto Control"},
-                {"type": "text", "name": "Status", "text": status_text},
-            ]
-
-            device_cards.append(
-                {
-                    "type": "custom:heating-control-schedule-card",
-                    "title": f"{status_icon} {device_name}",
-                    "entities": card_entities,
-                    "state_color": True,
-                }
-            )
-
-        if not device_cards:
-            return None
-
-        column_count = min(max(len(device_cards), 1), 2)
-
-        return {
-            "type": "vertical-stack",
-            "cards": [
-                {"type": "markdown", "content": "### Device Status"},
-                {
-                    "type": "custom:heating-control-responsive-grid",
-                    "columns": column_count,
-                    "square": False,
-                    "cards": device_cards,
-                },
-            ],
-        }
-
-    def _build_schedule_section(
-        self, entry_id: str, snapshot: Optional["HeatingStateSnapshot"]
-    ) -> Optional[Dict[str, Any]]:
-        """Build modern schedule cards with rich formatting."""
-        if not snapshot or not snapshot.schedule_decisions:
-            return None
-
-        # Build map of which devices are controlled by each schedule (keyed by schedule_id)
-        schedule_to_devices: Dict[str, List[str]] = {}
-        if snapshot.device_decisions:
-            for device_entity, device_decision in snapshot.device_decisions.items():
-                if device_decision.active_schedules:
-                    for sched_id in device_decision.active_schedules:
-                        schedule_to_devices.setdefault(sched_id, []).append(
-                            device_entity
-                        )
-
-        schedule_cards: List[Dict[str, Any]] = []
-
-        for decision in snapshot.schedule_decisions.values():
-            switch_entity = self._schedule_switch_entity(entry_id, decision.schedule_id)
-            controlling_devices = schedule_to_devices.get(decision.schedule_id, [])
-            controlling_count = len(controlling_devices)
-
-            # Status text
-            if not decision.enabled:
-                status = "Disabled"
-            elif decision.is_active and controlling_count > 0:
-                status = "Active"
-            elif decision.is_active:
-                status = "Superseded"
-            elif decision.in_time_window:
-                status = "In time window"
-            else:
-                status = "Idle"
-
-            # Time window
-            if decision.start_time == decision.end_time:
-                time_str = "All day"
-            else:
-                window_marker = "(now)" if decision.in_time_window else ""
-                time_str = f"{decision.start_time} - {decision.end_time} {window_marker}".strip()
-
-            # Build mode info
-            mode_lines: List[str] = []
-            if decision.hvac_mode_home:
-                temp = (
-                    f" @ {decision.target_temp_home:g}°"
-                    if decision.target_temp_home
-                    else ""
-                )
-                mode_lines.append(f"Home: {decision.hvac_mode_home.title()}{temp}")
-            if decision.hvac_mode_away:
-                temp = (
-                    f" @ {decision.target_temp_away:g}°"
-                    if decision.target_temp_away
-                    else ""
-                )
-                mode_lines.append(f"Away: {decision.hvac_mode_away.title()}{temp}")
-
-            # Presence status
-            presence_str = ""
-            if decision.only_when_home:
-                if decision.presence_ok:
-                    presence_str = "Home required: Yes"
-                elif decision.enabled:
-                    presence_str = "Home required: Waiting..."
-
-            temp_condition = getattr(decision, "temp_condition", "always")
-            temp_condition_met = getattr(decision, "temp_condition_met", True)
-            condition_badge, condition_label = self._format_schedule_band(
-                temp_condition
-            )
-            band_match_str = ""
-            if temp_condition != "always":
-                if temp_condition_met:
-                    band_match_str = "Yes"
-                elif decision.enabled:
-                    band_match_str = "No"
-
-            # Devices info
-            if controlling_count > 0:
-                device_names = [self._friendly_name(d) for d in controlling_devices]
-                if controlling_count > 2:
-                    devices_str = f"Controlling: {', '.join(device_names)}"
-                else:
-                    devices_str = f"Controlling: {', '.join(device_names)}"
-            else:
-                cfg_count = decision.device_count
-                devices_str = (
-                    f"Configured: {cfg_count} device{'s' if cfg_count != 1 else ''}"
-                    if cfg_count
-                    else "—"
-                )
-
-            # Build card with switch and info
-            card_entities: List[Dict[str, Any]] = [
-                {"entity": switch_entity, "name": "Enabled"},
-                {"type": "text", "name": "Band", "text": condition_label},
-                {"type": "text", "name": "Time", "text": time_str},
-                {"type": "text", "name": "Status", "text": status},
-            ]
-
-            if presence_str:
-                card_entities.append(
-                    {"type": "text", "name": "Presence", "text": presence_str}
-                )
-
-            if band_match_str:
-                card_entities.append(
-                    {"type": "text", "name": "Band Match", "text": band_match_str}
-                )
-
-            for mode_line in mode_lines:
-                card_entities.append(
-                    {"type": "text", "name": "Mode", "text": mode_line}
-                )
-
-            if decision.target_fan:
-                card_entities.append(
-                    {"type": "text", "name": "Fan", "text": decision.target_fan}
-                )
-
-            card_entities.append(
-                {"type": "text", "name": "Devices", "text": devices_str}
-            )
-
-            # Schedule card with status icon in title
-            status_icon = self._get_schedule_status_icon(decision)
-            schedule_cards.append(
-                {
-                    "type": "custom:heating-control-schedule-card",
-                    "title": f"{status_icon} [{condition_badge}] {decision.name}",
-                    "entities": card_entities,
-                    "state_color": True,
-                }
-            )
-
-        if not schedule_cards:
-            return None
-
-        column_count = min(max(len(schedule_cards), 1), 3)
-
-        return {
-            "type": "vertical-stack",
-            "cards": [
-                {"type": "markdown", "content": "### Schedules"},
-                {
-                    "type": "custom:heating-control-responsive-grid",
-                    "columns": column_count,
-                    "square": False,
-                    "cards": schedule_cards,
-                },
-            ],
-        }
 
     @staticmethod
     def _format_schedule_band(temp_condition: str) -> tuple[str, str]:
@@ -754,43 +487,6 @@ class HeatingControlDashboardStrategy(Strategy):
 
         # Fallback to a slugified title when no friendly name is available
         return entity_id.split(".", 1)[-1].replace("_", " ").title()
-
-    def _schedule_display_name(
-        self, snapshot: Optional["HeatingStateSnapshot"], schedule_ref: Optional[str]
-    ) -> str:
-        """Return a friendly name for a schedule using snapshot data when possible."""
-        if not schedule_ref:
-            return ""
-
-        schedule_decisions = getattr(snapshot, "schedule_decisions", None)
-        if schedule_decisions:
-            # Direct lookup by schedule_id (mapping keys) or by stored name
-            decision = schedule_decisions.get(schedule_ref)
-            if decision:
-                decision_name = getattr(decision, "name", None)
-                if isinstance(decision_name, str) and decision_name.strip():
-                    return decision_name
-
-            for decision in schedule_decisions.values():
-                schedule_id = getattr(decision, "schedule_id", None)
-                decision_name = getattr(decision, "name", None)
-                if schedule_ref in (schedule_id, decision_name):
-                    if isinstance(decision_name, str) and decision_name.strip():
-                        return decision_name
-                    break
-
-        return schedule_ref
-
-    def _get_schedule_status_icon(self, decision) -> str:
-        """Return a status marker for a schedule based on its current state."""
-        if not decision.enabled:
-            return STATUS_OFF
-        elif decision.is_active:
-            return STATUS_ON
-        elif decision.in_time_window:
-            return STATUS_WAIT
-        else:
-            return ""
 
     @staticmethod
     def _schedule_switch_entity(entry_id: str, schedule_id: str) -> str:

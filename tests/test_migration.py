@@ -105,7 +105,7 @@ async def test_migration_2_1_to_2_2_renames_presence_entity():
     assert update_calls[0] == call(entry, minor_version=2)
     assert update_calls[1] == call(
         entry,
-        minor_version=4,
+        minor_version=5,
         data={
             "source_selection_mode": "legacy_temperature",
             "gas_conversion": {},
@@ -231,7 +231,7 @@ async def test_migration_2_1_to_2_2_no_matching_entity():
     assert update_calls[0] == call(entry, minor_version=2)
     assert update_calls[1] == call(
         entry,
-        minor_version=4,
+        minor_version=5,
         data={
             "source_selection_mode": "legacy_temperature",
             "gas_conversion": {},
@@ -257,9 +257,9 @@ async def test_migration_2_1_to_2_2_no_matching_entity():
 
 
 @pytest.mark.asyncio
-async def test_already_at_2_4_no_migration():
+async def test_already_at_2_5_no_migration():
     """Config entry already at 2.3 should not trigger any migration."""
-    entry = _make_config_entry(version=2, minor_version=4)
+    entry = _make_config_entry(version=2, minor_version=5)
     hass = MagicMock()
     result = await async_migrate_entry(hass, entry)
 
@@ -270,7 +270,7 @@ async def test_already_at_2_4_no_migration():
 @pytest.mark.asyncio
 async def test_future_minor_version_no_migration():
     """Config entry at a future minor version should not trigger migration."""
-    entry = _make_config_entry(version=2, minor_version=4)
+    entry = _make_config_entry(version=2, minor_version=5)
     hass = MagicMock()
     result = await async_migrate_entry(hass, entry)
 
@@ -412,7 +412,7 @@ async def test_migration_2_2_to_2_3_persists_thresholds_in_options():
     assert result is True
     hass.config_entries.async_update_entry.assert_called_once_with(
         entry,
-        minor_version=4,
+        minor_version=5,
         data={
             CONF_OUTDOOR_TEMP_THRESHOLD: 5.0,
             "source_selection_mode": "legacy_temperature",

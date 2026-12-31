@@ -8,6 +8,8 @@ from .gas_conversion import GasConversion
 from .follow_source import (DEVICES_KEY as FOLLOW_DEVICES, ENABLED_KEY as FOLLOW_ENABLED,
     FLOOR_DEFAULT, FLOOR_KEY as FOLLOW_FLOOR, FLOOR_MAX, FLOOR_MIN, FLOOR_STEP,
     eligible as eligible_followers, valid_floor)
+from .source_profile import (ELECTRIC_KEY as SOURCE_ELECTRIC, ENABLED_KEY as SOURCE_ENABLED,
+    GAS_KEY as SOURCE_GAS, with_old_names, profile as source_profile)
 from .economic_dispatch import MODES, BANDS, validate_zones
 from homeassistant.helpers import selector
 from .device_economics import (
@@ -33,7 +35,7 @@ class EconomicsFlowMixin:
                 try:
                     model = validate_total_cost(json.loads(user_input['schedule_total_cost_json']))
                     if model.get('mode') == 'active' and not user_input.get(
-                            'house18_economic_control', self._global_settings.get('house18_economic_control', False)):
+                            SOURCE_ENABLED, self._global_settings.get(SOURCE_ENABLED, False)):
                         raise ValueError('requires_commissioned_adapter')
                 except (ValueError,TypeError):
                     errors['base'] = 'invalid_economics'
@@ -41,7 +43,7 @@ class EconomicsFlowMixin:
                 try:
                     relative = validate_relative_ratio(json.loads(user_input['relative_heat_ratio_json']))
                     if relative.get('mode') == 'active' and not user_input.get(
-                            'house18_economic_control', self._global_settings.get('house18_economic_control', False)):
+                            SOURCE_ENABLED, self._global_settings.get(SOURCE_ENABLED, False)):
                         raise ValueError('requires_commissioned_adapter')
                 except (ValueError,TypeError):
                     errors['base'] = 'invalid_economics'
@@ -58,8 +60,14 @@ class EconomicsFlowMixin:
             if user_input.get(FOLLOW_ENABLED) is True:
                 followers = user_input.get(FOLLOW_DEVICES, self._stored_followers())
                 if not followers or not set(followers) <= set(
-                        eligible_followers(self._selected_climate_entities)):
+                        eligible_followers(self._selected_climate_entities, {**self._source_view(), **user_input})):
                     errors[FOLLOW_DEVICES] = 'invalid_follow_devices'
+            if user_input.get(SOURCE_ENABLED) is True and (SOURCE_GAS in user_input or SOURCE_ELECTRIC in user_input):
+                chosen = source_profile({**self._source_view(), **user_input})
+                if (not chosen.gas or not chosen.electric
+                        or not chosen.members <= set(self._selected_climate_entities)
+                        or chosen.gas in user_input.get(SOURCE_ELECTRIC, ())):
+                    errors[SOURCE_GAS] = 'invalid_source_devices'
             if user_input.get('source_selection_mode', 'legacy_temperature') not in MODES:
                 errors['base'] = 'invalid_economics'
         if user_input is not None and not errors:
@@ -71,10 +79,11 @@ class EconomicsFlowMixin:
                 self._global_settings['schedule_total_cost'] = model
             if relative is not None:
                 self._global_settings['relative_heat_ratio'] = relative
-            if self._global_settings.get('house18_economic_control') is True:
+            if self._global_settings.get(SOURCE_ENABLED) is True:
                 # No false pair declaration is needed for this commissioned policy.
                 self._global_settings['source_selection_mode'] = 'legacy_temperature'
                 self._global_settings['source_selection_price_gate'] = False
+            self._global_settings.update(with_old_names(self._global_settings))
             policies = dict(self._global_settings.get("price_policies", {}))
             for fuel in ("gas", "electricity"):
                 entity = user_input[fuel + "_price_entity"]
@@ -97,6 +106,7 @@ class EconomicsFlowMixin:
                         policies[entity][bound] = value
             self._global_settings["price_policies"] = policies
             return await self.async_step_gas_conversion()
+        devices = source_profile(self._source_view())
         fields = {
             vol.Optional('schedule_total_cost_json', description={'suggested_value': json.dumps(
                 self._global_settings.get('schedule_total_cost', {'mode':'off'}), indent=2)}):
@@ -104,9 +114,14 @@ class EconomicsFlowMixin:
             vol.Optional('relative_heat_ratio_json', description={'suggested_value': json.dumps(
                 self._global_settings.get('relative_heat_ratio', {'mode':'off'}), indent=2)}):
                 selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
-            vol.Required('house18_economic_control',
-                         default=self._global_settings.get('house18_economic_control', False)):
+            vol.Required(SOURCE_ENABLED,
+                         default=self._global_settings.get(SOURCE_ENABLED, False)):
                 selector.BooleanSelector(),
+            vol.Optional(SOURCE_GAS, description={'suggested_value': devices.gas}):
+                selector.EntitySelector(selector.EntitySelectorConfig(domain='climate')),
+            vol.Optional(SOURCE_ELECTRIC, description={'suggested_value': [
+                    e for e in self._selected_climate_entities if e in devices.electric]}):
+                selector.EntitySelector(selector.EntitySelectorConfig(domain='climate', multiple=True)),
             vol.Required(OUTDOOR_MAX_AGE_KEY, default=self._global_settings.get(
                     OUTDOOR_MAX_AGE_KEY, OUTDOOR_MAX_AGE_DEFAULT_MIN)
                     if valid_outdoor_max_age_minutes(self._global_settings.get(
@@ -182,10 +197,14 @@ class EconomicsFlowMixin:
             step_id="economic_prices", data_schema=vol.Schema(fields), errors=errors
         )
 
+    def _source_view(self):
+        """The options as far as they are chosen in this flow."""
+        return {**self._global_settings, 'climate_devices': list(self._selected_climate_entities)}
+
     def _stored_followers(self):
         """Configured followers that are still managed and allowed to follow."""
         stored = self._global_settings.get(FOLLOW_DEVICES)
-        allowed = eligible_followers(self._selected_climate_entities)
+        allowed = eligible_followers(self._selected_climate_entities, self._source_view())
         return [e for e in stored if e in allowed] if isinstance(stored, (list, tuple)) else []
 
     async def async_step_gas_conversion(self, user_input=None):

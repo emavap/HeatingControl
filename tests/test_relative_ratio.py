@@ -296,7 +296,7 @@ async def test_relative_policy_selects_electric_and_preserves_house16(runtime):
     c.config_entry.data["relative_heat_ratio"] = runtime_model()
     c.hass.states.get("sensor.elec").state = ".01"
     await cycle(runtime)
-    h = c._economic_diagnostics["house18"]
+    h = c._economic_diagnostics["source"]
     assert h["selected_source"] == "electric"
     assert h["reason"] == "relative_electric_clearly_cheaper"
     rr = h["relative_heat_ratio"]
@@ -320,7 +320,7 @@ async def test_relative_precedence_over_physical_model(runtime):
     }
     c.hass.states.get("sensor.elec").state = ".01"
     await cycle(runtime)
-    h = c._economic_diagnostics["house18"]
+    h = c._economic_diagnostics["source"]
     assert h["selected_source"] == "electric"
     assert h["reason"] == "relative_electric_clearly_cheaper"
 
@@ -331,7 +331,7 @@ async def test_relative_scope_guard_rejects_house16(runtime):
     c.config_entry.data["relative_heat_ratio"] = runtime_model(zone_groups={LIVE_L: "1", W: "2"})
     c.hass.states.get("sensor.elec").state = ".01"
     await cycle(runtime)
-    h = c._economic_diagnostics["house18"]
+    h = c._economic_diagnostics["source"]
     assert h["reason"] == "relative_ratio_scope_invalid"
     assert h["selected_source"] == "gas"
     assert c.hass.states.get(W).state == "heat"
@@ -343,12 +343,12 @@ async def test_relative_missing_inputs_gas_fallback_and_cold_guard(runtime):
     c.config_entry.data["relative_heat_ratio"] = runtime_model()
     c.hass.states.get("sensor.elec").state = "unknown"
     await cycle(runtime)
-    h = c._economic_diagnostics["house18"]
+    h = c._economic_diagnostics["source"]
     assert h["selected_source"] == "gas"
     c.hass.states.get("sensor.elec").state = ".01"
     c.hass.states.get("sensor.weather").state = "4"
     await cycle(runtime, 1)
-    assert c._economic_diagnostics["house18"]["reason"] == "very_cold_gas_guard"
+    assert c._economic_diagnostics["source"]["reason"] == "very_cold_gas_guard"
 
 
 @pytest.mark.asyncio
@@ -375,8 +375,8 @@ async def test_service_validates_persists_and_requires_adapter(runtime):
     with pytest.raises(ValueError):
         await c.async_set_relative_heat_ratio(allowed_ratios=[1.0, 1.3, 1.1])
     # Enabling without the commissioned adapter is rejected.
-    c.config_entry.data["house18_economic_control"] = False
-    c.config_entry.options = {"house18_economic_control": False}
+    c.config_entry.data["source_control_enabled"] = False
+    c.config_entry.options = {"source_control_enabled": False}
     with pytest.raises(ValueError):
         await c.async_set_relative_heat_ratio(mode="active")
 

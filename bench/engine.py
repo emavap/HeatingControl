@@ -15,11 +15,12 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from custom_components.heating_control import controller as controller_module
 from custom_components.heating_control import coordinator as coordinator_module
 from custom_components.heating_control import device_economics, follow_source
-from custom_components.heating_control.house18 import GAS, ROOMS
+from bench.profile import GAS, ROOMS, PROFILE
 
 TZ = ZoneInfo('Europe/Brussels')
 LIVING, MASTER, OFFICE, BATHROOM = (ROOMS[r] for r in ('living', 'master', 'office', 'bathroom'))
@@ -141,8 +142,6 @@ class Bench:
         stamp = reported or self.now
         self.values[entity] = State(entity, str(state), attributes or {}, stamp)
 
-    # -- running --------------------------------------------------------------
-
     def run(self, coroutine):
         bench = self
 
@@ -166,6 +165,7 @@ class Bench:
         with (patch.object(coordinator_module, 'time', shim), patch.object(controller_module, 'time', shim),
               patch.object(follow_source, 'time', shim), patch.object(coordinator_module, 'datetime', Clock),
               patch.object(device_economics, 'datetime', Clock), patch.object(coordinator_module, 'Store', Store),
+              patch.object(dt_util, 'DEFAULT_TIME_ZONE', TZ),
               patch.object(DataUpdateCoordinator, '__init__', lambda self, *a, **k: None)):
             try:
                 self.start()
@@ -217,6 +217,9 @@ class Bench:
                     pass
             self._wake.clear()
 
+    async def until_seconds(self, moment, before=None):
+        await self.until(datetime.fromtimestamp(moment, timezone.utc), before)
+
     async def minutes(self, count, before=None):
         await self.until(self.now + timedelta(minutes=count), before)
 
@@ -224,7 +227,7 @@ class Bench:
 
     @property
     def house18(self):
-        return self.coordinator._economic_diagnostics.get('house18', {})
+        return self.coordinator._economic_diagnostics.get('source', {})
 
     @property
     def source(self):

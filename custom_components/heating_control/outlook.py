@@ -16,6 +16,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .device_economics import DEFAULT_GAS_PRICE, device_costs, positive
+from .source_profile import profile as source_profile
 
 DEFAULT_FORECAST_ENTITY = (
     "sensor.electricity_planner_diagnostics_monitoring_nord_pool_prices"
@@ -28,7 +29,7 @@ CROSSCHECK_TOLERANCE = (
 )
 ALLOWED_STEPS = (900, 1800, 3600)
 
-# Assumed, user-approved Midea proxy (Qlima copy is NOT manufacturer verified).
+# Assumed curve of a common heat pump; NOT verified by a manufacturer.
 DEFAULT_COP_CURVE = ((-7.0, 2.0), (2.0, 3.0), (7.0, 4.0), (12.0, 4.5))
 DEFAULT_GAS_EFFICIENCY = 0.90
 DEFAULT_COP_UNCERTAINTY = 0.25
@@ -46,7 +47,7 @@ TEMPERATURE_PLAUSIBLE_C = (-60.0, 60.0)
 
 ASSUMPTIONS = (
     "Estimates only: delivered-heat cost = price / COP (electric) or price / HHV efficiency (gas).",
-    "Heat-pump COP comes from an assumed Midea/Qlima proxy curve (not manufacturer verified) evaluated per interval at the forecast outdoor temperature; outside the curve range the COP is unknown, never extrapolated.",
+    "Heat-pump COP comes from an assumed heat-pump curve (not verified by a manufacturer) evaluated per interval at the forecast outdoor temperature; outside the curve range the COP is unknown, never extrapolated.",
     "Gas and resistance efficiency are assumptions, not measured. Gas price is fixed all-in; annual fees excluded.",
     "Only published future electricity prices are shown; nothing is extrapolated. Source advantage is not what the controller will run.",
 )
@@ -323,57 +324,37 @@ def interpolate_cop(temperature, curve=DEFAULT_COP_CURVE) -> float:
     raise ValueError("outdoor_outside_cop_curve")
 
 
-INSTALLATION_PREVIEW_MODELS = {
-    "climate.thermostat_hc1": {
-        "heat_source": "gas",
-        "efficiency": 0.90,
-        "coverage": "House radiators; not the same coverage as room heaters",
-    },
-    "climate.black_heater": {
-        "heat_source": "electric_resistance",
-        "efficiency": 1.0,
-        "coverage": "Bathroom only",
-    },
-    **{
-        entity: {
-            "heat_source": "heat_pump",
-            "cop_curve": DEFAULT_COP_CURVE,
-            "cop_source": "Approved assumed Midea curve / Qlima proxy; NOT manufacturer verified",
-            "cop_uncertainty": 0.25,
-            "coverage": room,
-        }
-        for entity, room in (
-            ("climate.aircobedroom2_aircobedroom2", "Office only"),
-            ("climate.aircobedroom_8ac419_aircobedroom", "Master bedroom only"),
-            ("climate.aircokitchen_aircokitchen", "Living area only"),
-        )
-    },
-}
+def _name(states, entity: str) -> str:
+    state = states.get(entity) if states is not None else None
+    return str(getattr(state, "attributes", {}).get("friendly_name") or entity)
 
 
-def derive_pairs(config: dict, outdoor_band: str | None) -> list[dict]:
+def derive_pairs(config: dict, outdoor_band: str | None, states=None) -> list[dict]:
     """Source pairs to compare: explicit pairs, zones, configured devices, else generic."""
     explicit = config.get("outlook_pairs")
     if isinstance(explicit, list) and explicit:
         return [dict(p) for p in explicit if isinstance(p, dict)]
     economics = config.get("device_economics") or {}
-    preview = config.get("outlook_devices") or INSTALLATION_PREVIEW_MODELS
+    preview = config.get("outlook_devices") or economics
+    gas_entity = source_profile(config).gas
+    gas_model = preview.get(gas_entity) if isinstance(preview, dict) else None
     installation_pairs = []
-    for entity in config.get("climate_devices", []):
-        model = preview.get(entity, {})
-        if model.get("heat_source") == "heat_pump":
-            installation_pairs.append(
-                {
-                    "id": entity,
-                    "label": model.get("coverage", entity),
-                    "heat_pump_device": entity,
-                    "gas_device": "climate.thermostat_hc1",
-                    "cop_curve": model.get("cop_curve"),
-                    "cop": model.get("cop"),
-                    "cop_source": model.get("cop_source"),
-                    "gas_efficiency": 0.90,
-                }
-            )
+    if isinstance(gas_model, dict):
+        for entity in config.get("climate_devices", []):
+            model = preview.get(entity)
+            if isinstance(model, dict) and model.get("heat_source") == "heat_pump":
+                installation_pairs.append(
+                    {
+                        "id": entity,
+                        "label": model.get("coverage") or _name(states, entity),
+                        "heat_pump_device": entity,
+                        "gas_device": gas_entity,
+                        "cop_curve": model.get("cop_curve") or DEFAULT_COP_CURVE,
+                        "cop": model.get("cop") if config.get("outlook_devices") else None,
+                        "cop_source": model.get("cop_source"),
+                        "gas_efficiency": gas_model.get("efficiency"),
+                    }
+                )
     if installation_pairs:
         return installation_pairs
     zones = config.get("economic_zones") or {}
@@ -592,11 +573,6 @@ def build_outlook(
             current.attributes.get("unit_of_measurement")
         )
         covering = [s for s in slots if s[0] <= now < s[1]]
-        near = [
-            s
-            for s in slots
-            if abs((s[0] - now).total_seconds()) <= 900 or s in covering
-        ]
         if covering and covering[0][2] is not None:
             out["crosscheck_current_price"] = current_value
             out["crosscheck_interval_price"] = covering[0][2]
@@ -668,7 +644,7 @@ def build_outlook(
     out["coverage_warning"] = (
         "Cost comparison only: different rooms/capacities are not interchangeable."
     )
-    for pair in derive_pairs(config, outdoor_band):
+    for pair in derive_pairs(config, outdoor_band, states):
         out["scenarios"].append(_scenario(config, pair, states, now, slots, temps, outdoor_temp))
     out["summary"] = _summary(out["devices"], slots, now)
     usable = [s for s in out["scenarios"] if s["status"] != "unavailable"] + [
@@ -838,10 +814,7 @@ def device_preview(config, states, slots, temps, gas, now):
     interval without a validated temperature (or outside the assumed curve) has unknown
     heat-pump cost while gas and resistance costs stay visible.
     """
-    models = config.get("outlook_devices") or {
-        **INSTALLATION_PREVIEW_MODELS,
-        **(config.get("device_economics") or {}),
-    }
+    models = config.get("outlook_devices") or config.get("device_economics") or {}
     result = []
     for entity in config.get("climate_devices", []):
         model = models.get(entity, {})
@@ -851,11 +824,11 @@ def device_preview(config, states, slots, temps, gas, now):
             "entity": entity,
             "label": attrs.get("friendly_name", entity),
             "coverage": model.get(
-                "coverage", "Room coverage not declared; not interchangeable"
+                "coverage", ""
             ),
             "heat_source": model.get("heat_source", "unknown"),
             "status": "unknown",
-            "reason": "Preview model not configured",
+            "reason": "No heat type entered in the options",
             "costs": [],
         }
         try:
@@ -906,7 +879,7 @@ def device_preview(config, states, slots, temps, gas, now):
                     uncertainty=0,
                 )
             else:
-                raise ValueError("Heating type unknown; configure preview model")
+                raise ValueError("No heat type entered in the options")
             row.update(status="estimate", reason=None)
             for position, (_, _, price) in enumerate(slots):
                 value = (
