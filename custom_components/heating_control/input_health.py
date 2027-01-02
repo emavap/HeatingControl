@@ -52,7 +52,7 @@ def _age(state, now):
 
 
 def input_issues(config, states, costs, now, band, *, outdoor_ok, band_at=None, zone=None,
-                 presence_assumed=False, remembered=frozenset()) -> list[str]:
+                 presence_assumed=False, remembered=None) -> list[str]:
     """Plain texts for people; stable while nothing changes, so history stays small."""
     issues = []
     sensor = config.get("outdoor_temp_sensor")
@@ -68,11 +68,15 @@ def input_issues(config, states, costs, now, band, *, outdoor_ok, band_at=None, 
                 issues.append(f"Outdoor temperature: not reported for more than {limit / 3600:g} hours")
     silent = sorted({t for group in _tracker_groups(config) for t in group if not has_value(states, t)})
     if silent:
-        text = "Presence: no value from " + ", ".join(_name(states, t) for t in silent)
+        def who(tracker):
+            if tracker not in (remembered or {}):
+                return _name(states, tracker)
+            home, until = remembered[tracker]
+            return (f"{_name(states, tracker)} (last answer {'home' if home else 'away'}, "
+                    f"counts until {datetime.fromtimestamp(until, zone):%d-%m %H:%M})")
+        text = "Presence: no value from " + ", ".join(who(t) for t in silent)
         if presence_assumed:
             text += "; the heating assumes somebody is home"
-        elif remembered.intersection(silent):
-            text += "; the last known answer is used"
         issues.append(text)
     disabled = set(config.get("disabled_devices") or [])
     prices: dict[str, str] = {}

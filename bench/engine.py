@@ -142,6 +142,13 @@ class Bench:
         stamp = reported or self.now
         self.values[entity] = State(entity, str(state), attributes or {}, stamp)
 
+    def report(self, entity, state):
+        """A tracker changes now, between two updates: Home Assistant also sends an event."""
+        self.set(entity, state)
+        listener = getattr(self.coordinator, 'note_tracker_answer', None)  # since 2.14.1
+        if listener and entity in self.coordinator.tracker_entities():
+            listener(SimpleNamespace(data={'entity_id': entity, 'new_state': self.values[entity]}))
+
     def run(self, coroutine):
         bench = self
 

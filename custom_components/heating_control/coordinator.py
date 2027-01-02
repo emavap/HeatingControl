@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 __all__ = ["HeatingControlCoordinator"]
 
 from homeassistant.const import STATE_HOME, STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import HomeAssistant, State
+from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -90,7 +90,7 @@ SOURCE_UNCONFIRMED_PAUSE = 7200
 OUTDOOR_TEMP_PLAUSIBLE = (-50.0, 60.0)
 OUTDOOR_BANDS = frozenset(('very_cold', 'cold', 'mild', 'warm'))
 MEMORY_SAVE_INTERVAL = 900
-PRESENCE_MEMORY = 7200  # how long the last known presence counts after a restart
+PRESENCE_MEMORY = 7200  # how long the last answer of a silent tracker counts, also over a restart
 STORAGE_TIMEOUT = 5
 CYCLE_MARGIN = 2
 LONG_OUTAGE = 4 * 3600
@@ -192,6 +192,9 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
         self._tracker_memory: Dict[str, Tuple[bool, float]] = {}
         self._presence_saved: Dict[str, Tuple[bool, float]] = {}
         self._trackers_reported: Set[str] = set()
+        # Silent trackers whose last answer still counted when the silence was seen.
+        self._trackers_silent: Set[str] = set()
+        self._silent_saved: Set[str] = set()
 
         # Counter for "soft updates" in progress (schedule/device toggles).
         # When > 0, the config entry update listener should skip full reload.
@@ -367,6 +370,8 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             fresh = now - stamp <= outdoor_max_age_seconds(self.config)
             return (band, stamp) if fresh and raw.get('sensor') == sensor else None
 
+        silent: Set[str] = set()
+
         def check_presence(raw):
             result = {}
             for tracker, value in ({} if raw is None else raw['trackers']).items():
@@ -374,6 +379,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                 if not isinstance(home, bool) or not is_moment(stamp, now):
                     raise ValueError('not a presence with a time')
                 result[tracker] = (home, stamp)
+            silent.update(t for t in result if raw['trackers'][t].get('silent') is True)
             return result
 
         saved = await self._async_read(self._band_store, check_band)
@@ -382,6 +388,7 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
             self._band_saved = saved
         self._tracker_memory = await self._async_read(self._presence_store, check_presence)
         self._presence_saved = dict(self._tracker_memory)
+        self._trackers_silent, self._silent_saved = set(silent), silent
 
     async def _async_store_memory(self, snapshot) -> None:
         now, band = time.time(), snapshot.diagnostics.outdoor_temp_state
@@ -392,34 +399,63 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
                     'band': band, 'at': now, 'sensor': self.config.get(CONF_OUTDOOR_TEMP_SENSOR)})):
             self._band_saved = (band, now)
         memory = dict(self.__dict__.get('_tracker_memory') or {})
+        silent = set(self.__dict__.get('_trackers_silent') or ())
         if getattr(self, '_presence_store', None) is not None and any(
                 e not in self._presence_saved or value[0] != self._presence_saved[e][0]
                 or value[1] - self._presence_saved[e][1] >= MEMORY_SAVE_INTERVAL
+                or (e in silent) != (e in self._silent_saved)
+                or (e in silent and value != self._presence_saved[e])  # the exact last answer, at once
                 for e, value in memory.items()):
             if await self._async_write(self._presence_store, {'trackers': {
-                    e: {'home': home, 'at': at} for e, (home, at) in memory.items()}}):
-                self._presence_saved = memory
+                    e: {'home': home, 'at': at, **({'silent': True} if e in silent else {})}
+                    for e, (home, at) in memory.items()}}):
+                self._presence_saved, self._silent_saved = memory, silent
 
     # -- presence --------------------------------------------------------------------
+
+    def tracker_entities(self) -> Set[str]:
+        """Every person or tracker that is used, for the whole house or for one schedule."""
+        groups = [self.config.get(CONF_DEVICE_TRACKERS)] + [
+            s.get(CONF_SCHEDULE_DEVICE_TRACKERS) for s in self.config.get(CONF_SCHEDULES) or []]
+        return {t for group in groups for t in group or [] if t}
+
+    @callback
+    def note_tracker_answer(self, event) -> None:
+        """Note an answer between two updates, so a silence right after it cannot hide it."""
+        if self._memory_restored and usable(event.data['new_state']):
+            self._note_answer(event.data['entity_id'], event.data['new_state'].state == STATE_HOME)
+
+    def _note_answer(self, entity_id, home) -> None:
+        self._tracker_memory[entity_id] = (home, time.time())
+        self._trackers_reported.add(entity_id)
+        self._trackers_silent.discard(entity_id)
 
     def _tracker_value(self, entity_id) -> Optional[bool]:
         """True home, False away, None unknown.
 
-        A tracker that gave no value yet since the start counts as what it said last,
-        for PRESENCE_MEMORY at most. Once it has reported, silence is unknown.
+        A silent tracker counts as what it said last, for PRESENCE_MEMORY from that
+        answer, whether or not there was a restart in between. After that it is unknown.
         """
         state = self.hass.states.get(entity_id)
         memory = self.__dict__.get('_tracker_memory')
         if usable(state):
             home = state.state == STATE_HOME
             if memory is not None:
-                memory[entity_id] = (home, time.time())
-                self._trackers_reported.add(entity_id)
+                self._note_answer(entity_id, home)
             return home
-        if memory is None or entity_id in self._trackers_reported or entity_id not in memory:
+        if memory is None or entity_id not in memory:
             return None
         home, stamp = memory[entity_id]
-        return home if 0 <= time.time() - stamp <= PRESENCE_MEMORY else None
+        now = time.time()
+        if stamp > now:  # the clock was put back: count from now, so it always ends
+            memory[entity_id] = (home, stamp := now)
+        if now - stamp <= PRESENCE_MEMORY:
+            self._trackers_silent.add(entity_id)
+            return home
+        if entity_id in self._trackers_silent:
+            # Its answer ran out while it was seen silent: away, also after a restart.
+            self._trackers_reported.add(entity_id)
+        return None
 
     def _cycle_deadline(self) -> float | None:
         """Moment before which every command of this cycle must be finished."""
@@ -1634,10 +1670,11 @@ class HeatingControlCoordinator(DataUpdateCoordinator[HeatingStateSnapshot]):
 
         return tracker_states, anyone_home, everyone_away
 
-    def _remembered_trackers(self) -> frozenset:
-        """Trackers whose last known answer is in use because they are silent since the start."""
-        return frozenset(e for e in self.__dict__.get('_tracker_memory') or ()
-                         if not usable(self.hass.states.get(e)) and self._tracker_value(e) is not None)
+    def _remembered_trackers(self) -> Dict[str, Tuple[bool, float]]:
+        """Silent trackers whose last answer is in use: that answer and until when it counts."""
+        return {e: (home, at + PRESENCE_MEMORY)
+                for e, (home, at) in dict(self.__dict__.get('_tracker_memory') or {}).items()
+                if not usable(self.hass.states.get(e)) and self._tracker_value(e) is not None}
 
     @staticmethod
     def _resolve_outdoor_temp_thresholds(config: Dict[str, Any]) -> Tuple[float, float, float]:

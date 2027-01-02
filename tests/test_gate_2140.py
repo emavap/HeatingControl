@@ -122,10 +122,12 @@ def test_presence_is_stored_and_survives_a_restart():
     run(story, outdoor=-4)
 
 
-def test_phones_that_fall_silent_while_running_are_away_as_before():
+def test_phones_that_fall_silent_while_running_are_away_after_two_hours():
     async def story(b):
         await b.minutes(5, feed)
         await b.minutes(3, silent)
+        assert b.snapshot.anyone_home and b.devices[GAS].temperature == 19.0
+        await b.minutes(120, silent)
         assert not b.snapshot.anyone_home and b.devices[GAS].temperature == 16.0
     run(story, outdoor=-4)
 

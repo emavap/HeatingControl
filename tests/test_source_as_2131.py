@@ -18,6 +18,11 @@ def test_every_recorded_start_is_repeated_exactly():
                             env={**os.environ, 'PYTHONHASHSEED': '0'})
     assert result.returncode == 0, result.stderr
     now = json.loads(result.stdout)
+    # Since 2.14.1 a phone that falls silent for a moment changes nothing: those starts are
+    # the ones of 2.14.0 in which the phone kept answering.
+    answering = json.loads((ROOT / 'tests/fixtures/silent_phone_2140.json').read_text())
+    assert len(answering) >= 6
+    recorded['blank'].update(answering)
     for mode in ('blank', 'known'):
         assert len(recorded[mode]) == 80 and now[mode].keys() == recorded[mode].keys()
         assert not {s for s in recorded[mode] if now[mode][s] != recorded[mode][s]}, mode

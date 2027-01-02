@@ -21,6 +21,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers import (
     config_validation as cv,
     device_registry as dr,
@@ -302,6 +303,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+    if trackers := coordinator.tracker_entities():
+        entry.async_on_unload(async_track_state_change_event(
+            hass, trackers, coordinator.note_tracker_answer))
 
     # Auto-create dashboard if it doesn't exist
     await _async_setup_dashboard(hass, entry)
@@ -452,10 +456,10 @@ async def _async_setup_frontend(hass: HomeAssistant) -> None:
                 hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_STRATEGY_SCRIPT}?v=20261207-graph6"
             )
         frontend.add_extra_js_url(
-            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=2.14.0"
+            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=2.14.1"
         )
         frontend.add_extra_js_url(
-            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=2.14.0"
+            hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=2.14.1"
         )
     except Exception:  # pylint: disable=broad-except
         hass.data.pop(FRONTEND_REGISTERED_KEY, None)
@@ -474,10 +478,10 @@ def _teardown_frontend(hass: HomeAssistant) -> None:
             hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_STRATEGY_SCRIPT}?v=20261207-graph6"
         )
     frontend.remove_extra_js_url(
-        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=2.14.0"
+        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_OUTLOOK_SCRIPT}?v=2.14.1"
     )
     frontend.remove_extra_js_url(
-        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=2.14.0"
+        hass, f"{FRONTEND_STATIC_PATH}/{FRONTEND_TOTAL_COST_SCRIPT}?v=2.14.1"
     )
 
 

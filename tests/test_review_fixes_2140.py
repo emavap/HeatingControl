@@ -181,7 +181,7 @@ def test_silent_inputs_are_reported_and_cleared():
             b.set(PHONES[0], 'unavailable', {'friendly_name': 'Phone of One'})
         await b.minutes(2, silent)
         assert b.snapshot.diagnostics.input_issues == (
-            'Presence: no value from Phone of One', 'Power price: no value')
+            'Presence: no value from Phone of One (last answer home, counts until 29-12 17:10)', 'Power price: no value')
         await b.minutes(2, feed)
         assert b.snapshot.diagnostics.input_issues == ()
         assert b.snapshot.diagnostics.as_dict()['input_issues'] == []

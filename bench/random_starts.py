@@ -61,10 +61,16 @@ def scenario(seed, options):
             'age': rng.choice((60, 300, 1500, 7200)), 'phase': rng.uniform(5, 60)}
 
 
+def falls_silent(event, options):
+    at, entity, value = event
+    return at > 0 and entity in options['device_trackers'] and value is None
+
 def play(seed, options, mode='known'):
     s = scenario(seed, options)
     if mode == 'ideal':  # nobody is taken for away, no band is lost: also for an older release
         s['events'] = [e for e in s['events'] if not (e[0] == 0 and e[1] in options['device_trackers'] and e[2] is None)]
+    if mode == 'answering':  # as blank, but no phone falls silent after the start
+        s['events'] = [e for e in s['events'] if not falls_silent(e, options)]
     truth, trackers = s['truth'], options['device_trackers']
     boiler = next(e for e, v in options['device_economics'].items() if v['heat_source'] == 'gas')
     second, = options['follow_source_devices']
@@ -92,7 +98,7 @@ def play(seed, options, mode='known'):
         if value is None:
             bench.values.pop(entity, None)
         elif entity in trackers:
-            bench.set(entity, 'home' if value else 'not_home')
+            bench.report(entity, 'home' if value else 'not_home')
         else:
             bench.set(entity, value, dict(UNIT) if 'temp' not in entity and 'outdoor' not in entity else {})
 
